@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en" translate="no">
+<head>
+<meta charset="utf-8">
+<meta name="google" content="notranslate">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>tu95-dgx-ds4.1</title>
+<link rel="icon" href="web/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="web/favicon-32.png" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="web/apple-touch-icon.png" sizes="180x180">
+<link rel="preload" href="fonts/geist-latin-wght.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/geist-mono-latin-wght.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="web/app.css">
+<script defer src="web/logs.js"></script>
+<script src="web/i18n-en.js"></script>
+<script src="web/i18n-zh.js"></script>
+<script src="web/i18n-es.js"></script>
+<script src="web/i18n-ru.js"></script>
+<script src="web/i18n.js"></script>
+<script defer src="web/bench.js"></script>
+<script defer src="web/app.js"></script>
+</head>
+<body>
+
+<header class="top">
+  <div class="brand"><img src="web/mark.svg" alt=""><span class="wordmark">tu95-dgx-ds4.1</span></div>
+  <div class="crumb">
+    <span class="crumb-sep" aria-hidden="true">/</span>
+    <span class="model" id="model"></span>
+    <div class="ms" id="models" hidden></div>
+    <button type="button" class="unload" id="unload" hidden data-i18n="static.main.unload">Unload</button>
+  </div>
+  <span class="grow"></span>
+  <button type="button" class="unload" id="btn-bench" data-i18n="tabs.bench">Benchmark</button>
+  <span class="sp">
+    <span class="lab"><span class="state" id="state" data-s="offline" data-i18n="static.main.connecting">Connecting</span><span class="state" id="pct" data-s="loading" hidden></span></span>
+    <span class="pbar" id="pbar" hidden><i></i></span>
+  </span>
+  <span class="where" id="host"></span>
+  <select class="lang" id="lang" aria-label="Language" data-i18n-aria-label="static.language"><option value="zh">中文</option><option value="en">English</option><option value="es">Español</option><option value="ru">Русский</option></select>
+  <span class="where" id="keyed" hidden data-i18n="static.main.apiKey">API key</span>
+</header>
+
+<form class="auth" id="auth" hidden>
+  <label for="key" data-i18n="static.main.apiKey">API key</label>
+  <input id="key" type="password" autocomplete="off" placeholder="Required by this server" data-i18n-placeholder="static.main.apiKeyPlaceholder">
+  <button data-i18n="static.main.connect">Connect</button>
+</form>
+
+<main>
+  <!-- decode, prefill and unified-memory GPU overview -->
+  <section class="hero" aria-label="Speed and GPU status" data-i18n-aria-label="static.main.heroAriaLabel">
+    <div class="col dec">
+      <div class="hd"><div class="k" id="dec-k" data-i18n="static.main.decode">Decode</div><div class="v big" id="dec-v">-</div><div class="sub" id="dec-sub"></div></div>
+      <div class="ch big" id="dec-chart"></div>
+    </div>
+    <div class="col pc">
+      <div class="hd"><div class="k" id="pre-k" data-i18n="static.main.prefill">Prefill</div><div class="v mid" id="pre-v">-</div><div class="sub" id="pre-sub"></div></div>
+      <div class="ch big" id="pre-chart"></div>
+    </div>
+    <div class="none" id="none" hidden></div>
+    <div class="col gpu-hero" id="gpu-hero"></div>
+  </section>
+
+  <!-- details panel: Requests | Slots | Hardware | Logs | Benchmark -->
+  <section class="panel" id="panel" aria-label="Details" data-i18n-aria-label="static.main.details">
+    <nav class="tabs" aria-label="Details" data-i18n-aria-label="static.main.details">
+      <div id="tabs" role="tablist"></div>
+      <span class="grow"></span>
+      <div class="tog" id="lfilter" role="group" aria-label="Log level" data-i18n-aria-label="static.main.logLevel" hidden>
+        <button type="button" data-f="all" aria-pressed="true" data-i18n="static.main.all">All</button><span aria-hidden="true">·</span><button type="button" data-f="warn" aria-pressed="false" data-i18n="static.main.warnings">Warnings</button>
+      </div>
+      <button type="button" class="jump" id="jump" hidden data-i18n="static.main.jumpToLatest">Jump to latest</button>
+    </nav>
+    <div class="body">
+      <section class="pane" id="p-req" role="tabpanel" hidden></section>
+      <section class="pane" id="p-slots" role="tabpanel" hidden></section>
+      <section class="pane" id="p-hw" role="tabpanel" hidden></section>
+      <section class="pane logs" id="p-logs" role="tabpanel" hidden>
+        <div class="lstat" id="log-status" data-i18n="static.main.connecting">Connecting</div>
+        <div id="log" role="log" aria-live="off" tabindex="0"></div>
+      </section>
+      <section class="pane bench" id="p-bench" role="tabpanel" hidden></section>
+    </div>
+  </section>
+
+</main>
+
+<!-- always on screen: the newest log line (opens Logs) and the session totals -->
+<footer class="tail">
+  <button type="button" class="ticker" id="ticker" title="Open the logs (L)" data-i18n-title="static.main.openLogsTitle"><span id="ticker-t"></span></button>
+  <button type="button" class="tot" id="totals" title="Pricing and totals" data-i18n-title="static.main.pricingAndTotals"></button>
+  <a class="tot" id="monitor" href="api-monitor" title="Every request with its input, answer and reasoning" data-i18n-title="static.main.requestsLinkTitle" data-i18n="static.main.requests">Requests</a>
+  <button type="button" class="heart" id="support" title="Support Basalt" data-i18n-title="static.main.supportBasalt" aria-label="Support Basalt" data-i18n-aria-label="static.main.supportBasalt"><svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M8 14s-5.5-3.4-5.5-7.4A3 3 0 0 1 8 4.6a3 3 0 0 1 5.5 2c0 4-5.5 7.4-5.5 7.4z" fill="currentColor"/></svg></button>
+</footer>
+
+</body>
+</html>

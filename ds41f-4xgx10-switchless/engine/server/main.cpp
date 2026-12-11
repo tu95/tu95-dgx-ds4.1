@@ -309,6 +309,12 @@ struct Args {
   float spec_cost[3] = {19.4f, 3.6f, 3.3f};
   int spec_gate = model::ops::kGateThresh;
   float spec_row_ms[model::ops::kDrafts + 1] = {21.10f, 25.38f, 29.26f, 32.76f, 35.61f, 38.70f, 41.70f, 44.70f};
+  int web_port = 0;
+  std::string web_addr = "127.0.0.1";
+  std::string web_dir = "web";
+  std::string web_upstream = "http://127.0.0.1:8888";
+  std::string web_key_file;
+  std::string web_upstream_key_file;
 };
 
 Args parse(int argc, char** argv) {
@@ -412,6 +418,12 @@ Args parse(int argc, char** argv) {
     else if (s == "--chain-every") a.chain_every = std::atoi(val().c_str());
     else if (s == "--head-raw") a.head_raw = true;
     else if (s == "--no-l2pf") a.no_l2pf = true;
+    else if (s == "--web-port") a.web_port = std::atoi(val().c_str());
+    else if (s == "--web-addr") a.web_addr = val();
+    else if (s == "--web-dir") a.web_dir = val();
+    else if (s == "--web-upstream") a.web_upstream = val();
+    else if (s == "--web-key-file") a.web_key_file = val();
+    else if (s == "--web-upstream-key-file") a.web_upstream_key_file = val();
     else if (s == "--setenv") {
       const std::string v = val();
       const size_t eq = v.find('=');
@@ -775,6 +787,12 @@ int main(int argc, char** argv) {
     so.spec_gate = a.spec_gate;
     so.profile_from_req = a.profile_from_req;
     std::copy(a.spec_row_ms, a.spec_row_ms + model::ops::kDrafts + 1, so.spec_row_ms);
+    so.web_port = a.web_port;
+    so.web_addr = a.web_addr;
+    so.web_dir = a.web_dir;
+    so.web_upstream = a.web_upstream;
+    so.web_key_file = a.web_key_file;
+    so.web_upstream_key_file = a.web_upstream_key_file;
     const int rc = serve(m, ring, wd, so);
     mem_report(a.rank, "stopped");
     return rc;

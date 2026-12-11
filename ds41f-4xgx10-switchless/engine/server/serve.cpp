@@ -73,11 +73,14 @@
 #include <vector>
 
 #include <cuda_profiler_api.h>
+#include <cuda_runtime.h>
 
 #include "common/check.h"
 #include "model/nvtx.h"
 #include "common/frontend_protocol.h"
 #include "common/keepfile.h"
+#include "webui/telemetry_hub.hpp"
+#include "webui/webui_server.hpp"
 
 namespace srv {
 namespace {
@@ -516,8 +519,9 @@ void add(DecodeEnd& a, const DecodeEnd& b) {
 
 class Server {
  public:
-  Server(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o, Io& io, size_t budget)
-      : m_(m), ring_(ring), wd_(wd), o_(o), io_(io), budget_(budget), slot_(m.slots(), 0) {}
+  Server(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o, Io& io, size_t budget,
+         dswebui::TelemetryHub* web = nullptr)
+      : m_(m), ring_(ring), wd_(wd), o_(o), io_(io), budget_(budget), web_(web), slot_(m.slots(), 0) {}
 
   // Requests let go after their session's last one ended first, then those that waited for a slot (when
   // one is there), then the front-end's frames, then a run of the requests decoding (run).
@@ -929,12 +933,39 @@ class Server {
   // A submit: held while its session is in flight (a session's requests run one at a time); waiting while
   // no slot can be had (every slot's session in flight, and no time-slicing); else started.
   void admit(Request&& rq) {
-    if (flying_.count(rq.h.session_id)) return held_.push_back(std::move(rq));
+    const auto push_q = [&]() {
+      if (!web_) return;
+      const double tnow = now_s();
+      std::vector<dswebui::QueuePreviewItem> qv;
+      auto add_q = [&](const std::deque<Request>& dq) {
+        for (const Request& x : dq) {
+          if (qv.size() >= dswebui::kMaxQueueItems) break;
+          dswebui::QueuePreviewItem item;
+          item.req_id = x.h.req_id;
+          item.prompt_tokens = (int32_t)x.prompt.size();
+          item.waited_s = std::max(0.0, tnow - x.t_recv);
+          qv.push_back(std::move(item));
+        }
+      };
+      add_q(ready_);
+      add_q(wait_);
+      add_q(held_);
+      web_->on_queue_update((int32_t)(ready_.size() + wait_.size() + held_.size()), qv);
+    };
+    if (flying_.count(rq.h.session_id)) {
+      held_.push_back(std::move(rq));
+      push_q();
+      return;
+    }
     const auto it = sess_.find(rq.h.session_id);
     const int need = need_clamped(rq);
-    if ((it == sess_.end() || it->second.slot < 0 || !fits(it->second.slot, need)) && pick_slot({}, need) < 0)
-      return wait_.push_back(std::move(rq));
+    if ((it == sess_.end() || it->second.slot < 0 || !fits(it->second.slot, need)) && pick_slot({}, need) < 0) {
+      wait_.push_back(std::move(rq));
+      push_q();
+      return;
+    }
     start(std::move(rq));
+    push_q();
   }
 
   // A request checked, then its flight's first run.
@@ -1157,6 +1188,7 @@ class Server {
       tu.ops_ms = 1e3 * (now_s() - (resume ? t0 : f.t_start));
     }
     // ---- prefill [q, n): chunks of prefill_rows; a short remainder as one step
+    if (web_) web_->on_slot_prefill_start(s, h.req_id, h.session_id, n, q, (int32_t)h.max_new_tokens, m_.slot_ctx(s));
     int pos = q;
     model::SampleOut first{};
     int first_row = 0;
@@ -1212,6 +1244,7 @@ class Server {
       wd_.started = 0;
       S->hist.insert(S->hist.end(), prompt.begin() + pos, prompt.begin() + pos + R);
       pos += R;
+      if (web_) web_->on_slot_prefill_progress(s, pos, n, q, now_s() - t0);
     }
     if (!f.rq.spans.empty()) {  // vision: the spans are for this prompt's chunks only
       Cmd c{};
@@ -1402,6 +1435,9 @@ class Server {
     std::copy(o_.spec_row_ms, o_.spec_row_ms + model::ops::kDrafts + 1, c.spec_row_ms);
     c.spec_tok = f.spec_tok, c.spec_ms = f.spec_ms;  // the drafts' rate goes on from the last run
     const double t_dec = now_s();
+    if (web_)
+      web_->on_slot_decode_start(S->slot, h.req_id, pos, (int32_t)f.out.size(), max_new,
+                                 f.t_first > 0 ? f.t_first - f.t_start : -1.0);
     issue(c);
     std::vector<int32_t> samples;
     bool ctl = false, cancel = false, pause = false;
@@ -1416,6 +1452,7 @@ class Server {
       }
       tokens(f.rq, o, row);  // a paused request's last tokens too: the session holds them
       f.out.push_back(o.row[row].token);
+      if (web_) web_->on_slot_decode_token(S->slot);
       if (!ctl && io_.submit_waiting() && admissible()) {  // a new request: this one pauses for its prefill
         m_.set_ctl(1);
         ctl = pause = true;
@@ -1432,13 +1469,17 @@ class Server {
       S->hist.push_back(c.tokens[0]);
       S->hist.insert(S->hist.end(), samples.begin(), samples.begin() + std::max(0, e.fed - 1));
     }
-    // a pause's last token may be a stop id (the control word ends the loop before it checks them)
-    return cancel || (e.why == kEndCancel && !pause) ? fe::kCancelled
-           : e.why == kEndStop || stop_id(f, f.out.back()) ? fe::kStop
-           : e.why == kEndContext                          ? fe::kContext
-           : (int)f.out.size() >= max_new                  ? fe::kLength
-           : pause                                         ? kPaused
-                                                           : kTurn;
+    const uint32_t ret_why = cancel || (e.why == kEndCancel && !pause) ? fe::kCancelled
+                             : e.why == kEndStop || stop_id(f, f.out.back()) ? fe::kStop
+                             : e.why == kEndContext                          ? fe::kContext
+                             : (int)f.out.size() >= max_new                  ? fe::kLength
+                             : pause                                         ? kPaused
+                                                                             : kTurn;
+    if (web_)
+      web_->on_slot_decode_slice_end(S->slot, (int32_t)S->hist.size(), (int32_t)f.out.size(),
+                                     f.de.vsteps, f.de.verified, f.de.accepted,
+                                     ret_why == kPaused || ret_why == kTurn);
+    return ret_why;
   }
 
   // The flights' run together, each in its own slot: a row of each per step (batch_loop), or with drafts
@@ -1478,6 +1519,13 @@ class Server {
       std::copy(o_.spec_row_ms, o_.spec_row_ms + model::ops::kDrafts + 1, c.spec_row_ms);
     }
     const double t_dec = now_s();
+    if (web_) {
+      for (int k = 0; k < n; ++k) {
+        web_->on_slot_decode_start(S[k]->slot, fl[k].rq.h.req_id, e[k].pos0, (int32_t)fl[k].out.size(),
+                                   (int32_t)fl[k].rq.h.max_new_tokens,
+                                   fl[k].t_first > 0 ? fl[k].t_first - fl[k].t_start : -1.0);
+      }
+    }
     issue(c);
     bcast_payload(ring_, e.data(), e.size() * sizeof(BatchEntry), 0);
     uint32_t ctl = 0;
@@ -1507,6 +1555,7 @@ class Server {
       const int32_t t = o.row[row].token;
       tokens(f.rq, o, row);  // a paused request's last tokens too: the session holds them
       f.out.push_back(t);
+      if (web_) web_->on_slot_decode_token(e[k].slot);
       // a new request pauses the batch when it can have a slot; one waiting for a slot does when this one
       // ends, which frees one (its session no longer in flight)
       const bool ends = stop_id(f, t) || (int)f.out.size() >= (int)f.rq.h.max_new_tokens;
@@ -1560,6 +1609,10 @@ class Server {
                     why[k] == kPaused ? "paused" : why[k] == kTurn ? "turn" : why[k] == fe::kStop ? "stop"
                     : why[k] == fe::kLength ? "length" : why[k] == fe::kCancelled ? "cancelled" : "context");
       ends += b;
+      if (web_)
+        web_->on_slot_decode_slice_end(S[k]->slot, (int32_t)S[k]->hist.size(), (int32_t)f.out.size(),
+                                       f.de.vsteps, f.de.verified, f.de.accepted,
+                                       why[k] == kPaused || why[k] == kTurn);
     }
     // the run for the log: its steps' median (g_t_wait: when each step's samples came); with drafts, the
     // tokens and rows per step, the drafts accepted of those verified, and the steps' GPU ms by rows
@@ -1647,13 +1700,14 @@ class Server {
       const size_t at = std::strlen(sl);
       std::snprintf(sl + at, sizeof sl - at, "; done sent %.1f ms before its run returned", 1e3 * (now_s() - f.t_done));
     }
+    const char* fin_str = why == fe::kStop ? "stop" : why == fe::kLength ? "length"
+                          : why == fe::kCancelled ? "cancelled" : "context";
     std::printf("serve: req %llu session %016llx: prompt %u, reused %d (%s), prefill %.1f ms (%.0f tok/s), %zu tokens "
                 "in %.1f ms (%.1f tok/s), %s; store %.1f MiB; session %d positions, %.1f MiB, %zu window snapshots%s\n",
                 (unsigned long long)h.req_id, (unsigned long long)h.session_id, h.n_prompt, f.q, kHow[f.pl.how],
                 1e3 * (f.t_first > 0 ? f.t_first - f.t_start : 0.0),
                 (h.n_prompt - f.q) / std::max(1e-9, f.t_first - f.t_start), f.out.size(), 1e3 * t_dec,
-                f.decoded / std::max(1e-9, t_dec),
-                why == fe::kStop ? "stop" : why == fe::kLength ? "length" : why == fe::kCancelled ? "cancelled" : "context",
+                f.decoded / std::max(1e-9, t_dec), fin_str,
                 m_.state_bytes() / 1048576.0, S ? (int)S->hist.size() : 0, si.bytes / 1048576.0, si.snaps.size(), sl);
     const Turn& u = f.tu;
     std::printf("serve: req %llu turn: state ops %.1f ms (GPU %.1f), %d chunks: layers 0-19 %.1f ms, replay %.1f ms, "
@@ -1661,11 +1715,65 @@ class Server {
                 "%.1f ms\n",
                 (unsigned long long)h.req_id, u.ops_ms, u.ops_gpu_ms, u.chunks, u.pf[0], u.pf[1], u.pf[2], u.pf[3],
                 u.rows_ms, u.tail_ms, u.dec1_ms);
+    if (web_) {
+      int fin_slot = S ? S->slot : -1;
+      if (fin_slot < 0) {
+        for (int idx = 0; idx < (int)slot_.size(); ++idx) {
+          if (slot_[idx] == h.session_id) { fin_slot = idx; break; }
+        }
+      }
+      if (fin_slot >= 0) web_->on_slot_idle(fin_slot, S ? (int32_t)S->hist.size() : 0);
+      dswebui::CompletedRequestInfo ci;
+      ci.req_id = h.req_id;
+      ci.session_id = h.session_id;
+      ci.id_str = "req-" + std::to_string((unsigned long long)h.req_id);
+      ci.slot = fin_slot >= 0 ? fin_slot : 0;
+      ci.prompt_tokens = (int32_t)h.n_prompt;
+      ci.reused_tokens = f.q;
+      ci.output_tokens = (int32_t)f.out.size();
+      ci.decoded_tokens = f.decoded > 0 ? f.decoded : (int32_t)f.out.size();
+      ci.prompt_ms = 1e3 * (f.t_first > 0 ? std::max(0.0, f.t_first - f.t_start) : 0.0);
+      ci.decode_ms = 1e3 * t_dec;
+      ci.duration_s = std::max(0.0, t_end - f.t_start);
+      ci.ttft_s = f.t_first > 0 ? std::max(0.0, f.t_first - f.t_start) : ci.duration_s;
+      ci.verify_steps = de->vsteps;
+      ci.drafts_verified = de->verified;
+      ci.drafts_accepted = de->accepted;
+      ci.finish_reason = fin_str;
+      web_->on_request_complete(ci);
+
+      char lbuf[256];
+      const double dec_rate = (t_dec > 1e-6 && f.decoded > 0) ? (f.decoded / t_dec) : 0.0;
+      std::snprintf(lbuf, sizeof lbuf, "req %llu prompt=%u reused=%d pf=%.0fms out=%zu dec=%.1f tok/s (%s)",
+                    (unsigned long long)h.req_id, h.n_prompt, f.q, ci.prompt_ms, f.out.size(),
+                    dec_rate, fin_str);
+      web_->log("eng", "info", lbuf, false);
+    }
     if (!S) release(h.session_id);
     for (auto it = held_.begin(); it != held_.end();)  // the session's held requests go on, in order
       if (it->h.session_id == h.session_id) ready_.push_back(std::move(*it)), it = held_.erase(it);
       else ++it;
     evict(h.session_id);
+    if (web_) {
+      dswebui::StoreStats st{};
+      st.ram_used_bytes = m_.state_bytes();
+      st.ram_cap_bytes = m_.state_capacity();
+      st.disk_used_bytes = m_.state_disk_bytes();
+      st.disk_cap_bytes = m_.state_disk_capacity();
+      st.sessions_cached = (int32_t)sess_.size();
+      web_->on_store_update(st);
+      const double tnow = now_s();
+      std::vector<dswebui::QueuePreviewItem> qv;
+      for (const Request& x : ready_) {
+        if (qv.size() >= dswebui::kMaxQueueItems) break;
+        qv.push_back({x.h.req_id, "openai", "/v1/chat/completions", (int32_t)x.prompt.size(), std::max(0.0, tnow - x.t_recv)});
+      }
+      for (const Request& x : wait_) {
+        if (qv.size() >= dswebui::kMaxQueueItems) break;
+        qv.push_back({x.h.req_id, "openai", "/v1/chat/completions", (int32_t)x.prompt.size(), std::max(0.0, tnow - x.t_recv)});
+      }
+      web_->on_queue_update((int32_t)(ready_.size() + wait_.size() + held_.size()), qv);
+    }
   }
 
   Session* find(uint64_t id) {
@@ -1679,6 +1787,7 @@ class Server {
   const ServeOptions& o_;
   Io& io_;
   const size_t budget_;  // the store's bytes kept between requests (the rest: room for the next one)
+  dswebui::TelemetryHub* web_ = nullptr;
   std::map<uint64_t, Session> sess_;
   std::vector<uint64_t> slot_;  // the session whose working state each slot holds (0: none)
   std::deque<Flight> rot_;      // requests between their first token and their end, in turn
@@ -1712,9 +1821,56 @@ int serve(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o
   std::printf("serve: listening on %s (context %d, session store %.2f GiB, kept between requests %.2f GiB)\n",
               o.socket.c_str(), o.max_ctx, m.state_capacity() / 1073741824.0, budget / 1073741824.0);
   end_early();  // its line in the start log
-  Server s(m, ring, wd, o, io, budget);
+  std::unique_ptr<dswebui::TelemetryHub> web_hub;
+  std::unique_ptr<dswebui::WebUiServer> web_srv;
+  if (o.web_port > 0 && o.web_port <= 65535) {
+    dswebui::ClusterInfo ci;
+    ci.model_name = o.name;
+    ci.max_slots = m.slots();
+    ci.max_context = o.max_ctx;
+    ci.enable_spec = o.spec && m.spec();
+    ci.enable_ced = o.ced;
+    dswebui::WebUiConfig wcfg;
+    wcfg.host = o.web_addr.empty() ? "127.0.0.1" : o.web_addr;
+    wcfg.port = o.web_port;
+    wcfg.web_dir = o.web_dir;
+    wcfg.upstream_url = o.web_upstream;
+    std::string kerr;
+    if (!o.web_key_file.empty() && !dswebui::load_key_file(o.web_key_file, wcfg.api_key, kerr, true)) {
+      std::printf("serve: webui key file error (%s); starting webui disabled\n", kerr.c_str());
+    } else {
+      if (!o.web_upstream_key_file.empty()) {
+        std::string uerr;
+        if (!dswebui::load_key_file(o.web_upstream_key_file, wcfg.upstream_api_key, uerr, false)) {
+          std::printf("serve: webui upstream key warning: %s\n", uerr.c_str());
+        }
+      }
+      ci.api_key_enabled = !wcfg.api_key.empty();
+      web_hub = std::make_unique<dswebui::TelemetryHub>(ci);
+      for (int idx = 0; idx < m.slots(); ++idx) web_hub->set_slot_capacity(idx, m.slot_ctx(idx));
+      // Background probe calls only thread-safe cudaMemGetInfo; store bytes come from main thread via on_store_update().
+      web_hub->set_gpu_probe([]() {
+        dswebui::GpuMemSample gs;
+        size_t df = 0, dt = 0;
+        if (cudaMemGetInfo(&df, &dt) == cudaSuccess && dt >= df) {
+          gs.mem_total = dt;
+          gs.mem_used = dt - df;
+        }
+        return gs;
+      });
+      web_srv = std::make_unique<dswebui::WebUiServer>(*web_hub, wcfg);
+      if (web_srv->start_async() <= 0) {
+        std::printf("serve: webui failed to bind %s:%d (continuing inference without webui)\n",
+                    wcfg.host.c_str(), wcfg.port);
+        web_srv.reset();
+        web_hub.reset();
+      }
+    }
+  }
+  Server s(m, ring, wd, o, io, budget, web_hub.get());
   s.load_kept();
   s.loop();
+  if (web_srv) web_srv->stop();
   if (g_prof) CUDA_CHECK(cudaProfilerStop());
   std::printf("serve: stopped\n");
   return 0;

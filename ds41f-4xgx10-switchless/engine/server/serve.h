@@ -44,6 +44,13 @@ struct ServeOptions {
   // --profile-from-req N: request N's first command opens nsys's capture range on every rank
   // (model::kFlagProfile; nsys --capture-range=cudaProfilerApi), until the server stops. 0: never.
   uint64_t profile_from_req = 0;
+  // Built-in pure C++20 real-time Web UI dashboard (rank 0 only, 0 = disabled by default).
+  int web_port = 0;
+  std::string web_addr = "127.0.0.1";
+  std::string web_dir = "web";
+  std::string web_upstream = "http://127.0.0.1:8888";
+  std::string web_key_file;
+  std::string web_upstream_key_file;
 };
 
 // Serves until SIGINT / SIGTERM, then stops the other ranks (kCmdStop). Rank 0 only.
