@@ -61,6 +61,7 @@ struct Prefill {
   uint8_t *lin_kv, *lin_sc;  // one layer's window: up to 127 positions before the chunk, then the chunk
   int *tok, *pos, *ridx, *counters, *topk_mine, *topk[kIdxSlots], *pool;
   // keys: a batch of the dense scans' rows (kIdxBatch x kstride), or the Reindex scans' rows (Q x the pool)
+  int idx_batch = kIdxBatch;
   uint16_t *keys, *bkeys, *topkey, *poolkey;
   uint8_t* iqf;  // the dense scans' queries (attn::IndexQ): codes, scales, head weights of this rank's rows
   uint32_t* iqsc;
@@ -68,6 +69,14 @@ struct Prefill {
   void* moe_ws;
   cudaStream_t cs = nullptr;  // the reduce-scatters of the column groups (high priority)
   cudaEvent_t ev_grp[kColGroups], ev_cs;
+  cudaStream_t l2s = nullptr, ps = nullptr;
+  cudaEvent_t ev_l2_up = nullptr, ev_l2_d[6] = {}, ev_l2_r[4] = {}, ev_l2_p[4] = {}, ev_l2_a[4] = {};
+  size_t l2_persist_max = 0, l2_win_bytes = 0;
+  void* l2_win_ptr = nullptr;
+  void* l2_zero_ptr = nullptr;
+  size_t l2_zero_bytes = 0;
+  bool yq_h0_inflight = false;
+  int yq_h0_q0 = 0;
   int32_t* tok_h;  // pinned staging of the chunk's tokens
   // CED: this rank's records of the positions kept (its own rows of them), every rank's (the replay's
   // all-gather); per slot the position (-1: none) and the rank whose row it was; the end of the last

@@ -117,6 +117,21 @@ bool wide_ar2() {
   static const bool u = getenv("DSGB10_WIDE_AR") && atoi(getenv("DSGB10_WIDE_AR")) >= 2;
   return u;
 }
+bool wide_ar3() {
+  static const bool u = getenv("DSGB10_WIDE_AR") && atoi(getenv("DSGB10_WIDE_AR")) >= 3;
+  return u;
+}
+int bulk_n_colls(uint32_t cap, size_t nbytes, bool f32) {
+  static const uint32_t env_c = [] {
+    const char* e = std::getenv("DSGB10_BULK_CHUNK");
+    return e ? (uint32_t)std::atol(e) : 0u;
+  }();
+  const uint32_t mask = f32 ? 127u : 63u;
+  uint32_t chunk = (env_c && env_c < cap) ? env_c : cap;
+  chunk &= ~mask;
+  if (!chunk) chunk = cap & ~mask;
+  return (int)(2 * ((nbytes + chunk - 1) / chunk));
+}
 
 // DSGB10_AR_BULK=F[,A] (needs DSGB10_WIDE_AR): rows from which the FFN (F) and the attention (A)
 // all-reduce run as the bulk chain; unset: kDecodeRows + 1 for both (wide steps only, as before).
@@ -246,9 +261,9 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
     route_f = fopen(rd, "wb");
     if (!route_f) die("model: DSGB10_ROUTE_DUMP %s", rd);
   }
-  rope_plain = dalloc<float2>((size_t)opt.max_ctx * 32);
+  rope_plain = dalloc<float2>((size_t)(opt.max_ctx + 8) * 32);
   rope_yarn = dalloc<float2>((size_t)opt.max_ctx * 32);
-  attn::rope_table_build(rope_plain, opt.max_ctx, false, st);
+  attn::rope_table_build(rope_plain, opt.max_ctx + 8, false, st);
   attn::rope_table_build(rope_yarn, opt.max_ctx, true, st);
   kstride = std::max(opt.max_ctx, kPoolBlocks * 8);
   kstride = (kstride + attn::kScoreAlign - 1) / attn::kScoreAlign * attn::kScoreAlign;
@@ -854,13 +869,18 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
     dsk::gemv_woa(o, R, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, cwoa, false, st, oq, os);
     dsk::gemv_fp8(oq, os, R, w.wob, w.sob, kDim, kOPart, part, c8, st);
   }
-  l2pf(4, L, R);
   join(sa);
-  if (wide_ar() && R >= ar_bulk_min(1)) {  // bulk all-reduce + the separate kernels (same bits)
-    comm::allreduce_bulk_bf16(ch, part, sub, (size_t)R * kDim, st);
-    attn::hc_post(U(sub), U(x), a_post, a_comb, R, U(mid), st);
-    attn::hc_pre(U(mid), a_pre, R, nullptr, U(yraw), nullptr, st);
+  if (wide_ar() && R >= ar_bulk_min(1)) {  // bulk all-reduce (+ fused hc when WIDE_AR>=3; same bits)
+    l2pf(4, L, R, bulk_n_colls(ch.cap, (size_t)R * kDim * 2, false));
+    if (wide_ar3()) {
+      ops::allreduce_bulk_hc(ch, part, false, R, x, a_post, a_comb, a_pre, mid, yraw, dumps ? sub : nullptr, st);
+    } else {
+      comm::allreduce_bulk_bf16(ch, part, sub, (size_t)R * kDim, st);
+      attn::hc_post(U(sub), U(x), a_post, a_comb, R, U(mid), st);
+      attn::hc_pre(U(mid), a_pre, R, nullptr, U(yraw), nullptr, st);
+    }
   } else {
+    l2pf(4, L, R, 1);
     ops::allreduce_hc(ch, part, false, R, x, a_post, a_comb, a_pre, mid, yraw, dumps ? sub : nullptr, st);
   }
   if (dumps) {
@@ -878,7 +898,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
 
 // Options::l2pf (kernels/l2pf.cu): while the window's collective (1, 2, 4) or the attention (3) leaves DRAM idle, a
 // paced prefetch into L2 of the weights layer L's step reads next, on sc. It writes nothing the model reads.
-void Model::Impl::l2pf(int win, int L, int R) {
+void Model::Impl::l2pf(int win, int L, int R, int n_colls) {
   if (!sc || L >= opt.n_layers) return;
   const LayerW& w = lw[L];
   auto s8 = [](int N, int K) { return (size_t)((N + 31) / 32) * (K / 32); };  // an f8 tensor's scales
@@ -896,7 +916,7 @@ void Model::Impl::l2pf(int win, int L, int R) {
       {{w.moe.sh_w2, w.moe.sh_s2}, {(size_t)kDim * kInterPart, s8(kDim, kInterPart)}}};
   fork(sc);
   const bool coll = win != 3;  // the attention's window has no collective to stop it
-  dsk::l2pf_window(t, L, win, R, coll ? ch.ready : nullptr, coll ? ch.seq : nullptr, l2s, sc);
+  dsk::l2pf_window(t, L, win, R, coll ? ch.ready : nullptr, coll ? ch.seq : nullptr, l2s, sc, n_colls);
 }
 
 // ---- FFN ----------------------------------------------------------------------------------------
@@ -1007,19 +1027,24 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
                     &in_d->rows);
   }
   if (route_ring) k_route_copy<<<1, 128, 0, st>>>(ridx, in_d, L, route_ring);
-  l2pf(1, L + 1, R);
   join(sa);  // the mixes
   // the experts' partial sums all-reduced, hc_post into the next block's input, and its collapse
-  if (wide_ar() && R >= ar_bulk_min(0)) {  // bulk all-reduce + the separate kernels (same bits)
-    if (wide_ar2()) {
-      comm::allreduce_bulk_f32_bf16(ch, ymoe, sub, (size_t)R * kDim, st);
+  if (wide_ar() && R >= ar_bulk_min(0)) {  // bulk all-reduce (+ fused hc when WIDE_AR>=3; same bits)
+    l2pf(1, L + 1, R, bulk_n_colls(ch.cap, (size_t)R * kDim * 4, true));
+    if (wide_ar3()) {
+      ops::allreduce_bulk_hc(ch, ymoe, true, R, mid, f_post, f_comb, next_pm, x, yraw, dumps ? sub : nullptr, st);
     } else {
-      comm::allreduce_bulk_f32(ch, ymoe, ymoe, (size_t)R * kDim, st);
-      ops::f32_to_bf16(ymoe, sub, R * kDim, st);
+      if (wide_ar2()) {
+        comm::allreduce_bulk_f32_bf16(ch, ymoe, sub, (size_t)R * kDim, st);
+      } else {
+        comm::allreduce_bulk_f32(ch, ymoe, ymoe, (size_t)R * kDim, st);
+        ops::f32_to_bf16(ymoe, sub, R * kDim, st);
+      }
+      attn::hc_post(U(sub), U(mid), f_post, f_comb, R, U(x), st);
+      attn::hc_pre(U(x), next_pm, R, nullptr, U(yraw), nullptr, st);
     }
-    attn::hc_post(U(sub), U(mid), f_post, f_comb, R, U(x), st);
-    attn::hc_pre(U(x), next_pm, R, nullptr, U(yraw), nullptr, st);
   } else {
+    l2pf(1, L + 1, R, 1);
     ops::allreduce_hc(ch, ymoe, true, R, mid, f_post, f_comb, next_pm, x, yraw, dumps ? sub : nullptr, st);
   }
   if (dumps) {

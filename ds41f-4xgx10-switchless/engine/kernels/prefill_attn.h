@@ -20,6 +20,14 @@ namespace dsk {
 void sparse_attn_p(const uint16_t* q_pre, const int* pos, int rows, const float2* table, attn::Window win,
                    attn::Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out, cudaStream_t s,
                    int win_lo = 0);
+// High-occupancy 2-row 512-thread (16 warps/SM) sparse attention: shared FP8 window + in-CTA shared/private
+// partitioned FP4 top-k (enabled in sparse_attn_p via DSGB10_PF_ATTN_V2=1, or called directly for A/B tests).
+void sparse_attn_p_v2(const uint16_t* q_pre, const int* pos, int rows, const float2* table, attn::Window win,
+                      attn::Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out, cudaStream_t s,
+                      int win_lo = 0);
+void sparse_attn_p_v3(const uint16_t* q_pre, const int* pos, int rows, const float2* table, attn::Window win,
+                      attn::Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out, cudaStream_t s,
+                      int win_lo = 0);
 
 // ---- indexer (prefill_index.cu) ---------------------------------------------------------------------
 // attn::index_score's dense scan (one part) for many rows, bit-identical: keys[r][i] for positions
@@ -74,6 +82,7 @@ struct HcBoundary {
   uint8_t *xq = nullptr, *xs = nullptr;  // e4m3 [rows][5120], ue8m0 [rows][160]
   float *pre_out = nullptr, *post_out = nullptr, *comb_out = nullptr;
   float* proj_out = nullptr;          // optional [rows][25]: hc_fn . y and sum(y^2) (tests)
+  bool write_x_out = true;            // false: skip writing x_out when callers only read xq/xs
 };
 void hc_boundary_p(const HcBoundary& a, int rows, cudaStream_t s);
 // hc_boundary_p's rows per CTA (4, 8, 16, 32; -1: by the chunk's rows; 0: the default) and L2 prefetch

@@ -658,7 +658,7 @@ Spec::~Spec() {
   for (auto& g : bgraphs) cudaGraphExecDestroy(g.second);
   for (auto& g : cgraphs) cudaGraphExecDestroy(g.second);
   for (void* p : whole) cudaFree(p);
-  cudaFree(rope);
+  // rope is aliased to Model::Impl::rope_plain (freed by Model::Impl)
   cudaFree(mh);
   cudaFree(ss);
   cudaFree(row0);
@@ -686,8 +686,7 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
   Spec& sp = *spec;
   sp.comm = std::make_unique<RingComm>(ch);
   if (sc) sp.comm->set_pf(sc);  // DSGB10_L2PF "d:" budgets (default: nothing launched)
-  sp.rope = dalloc<float2>((size_t)(opt.max_ctx + 8) * 32);
-  attn::rope_table_build(sp.rope, opt.max_ctx + 8, false, st);
+  sp.rope = rope_plain;  // shared with Model::Impl::rope_plain (max_ctx + 8, identical non-YaRN table)
   // the drafter's mHC projections and router rows whole on every rank (dspark.h BlockW): 9 collectives fewer
   // in each draft, the same bits
   dspark::Weights dw = draft ? dspark::weights_from({draft, &wf}) : dspark::weights_from({&wf});

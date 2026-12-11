@@ -19,6 +19,7 @@ Over it the reply is {"ok": false, "code": "too_many_rows", "error"} and encodin
 """
 
 import argparse
+from collections import OrderedDict
 import hashlib
 import json
 import os
@@ -43,6 +44,7 @@ p.add_argument("--model", default="/model")
 p.add_argument("--host", default="127.0.0.1")
 p.add_argument("--port", type=int, default=18950)
 p.add_argument("--max-images", type=int, default=100)
+p.add_argument("--cache-mib", type=int, default=1024, help="LRU embedding cache size in MiB (0 disables)")
 # The rows (image tokens) of all the images of one request together. Memory follows rows, not the number
 # of images: each row is 10 KiB here, again in the front-end and again in the engine. dsfront sends its
 # own cap (--max-image-rows, the same default) with each request; the lower of the two applies.
@@ -282,6 +284,35 @@ def row_limit(req):
     return limit
 
 
+_emb_cache = OrderedDict()  # sha256 bytes -> (rows, hash_u64, grid, blob_bytes)
+_emb_cache_bytes = 0
+
+
+def _cache_get(digest):
+    hit = _emb_cache.get(digest)
+    if hit is not None:
+        _emb_cache.move_to_end(digest)
+    return hit
+
+
+def _cache_put(digest, entry):
+    global _emb_cache_bytes
+    cap = max(0, a.cache_mib) * (1 << 20)
+    if cap <= 0:
+        return
+    blob_len = len(entry[3])
+    if blob_len > cap:
+        return
+    old = _emb_cache.pop(digest, None)
+    if old is not None:
+        _emb_cache_bytes -= len(old[3])
+    while _emb_cache and _emb_cache_bytes + blob_len > cap:
+        _, evicted = _emb_cache.popitem(last=False)
+        _emb_cache_bytes -= len(evicted[3])
+    _emb_cache[digest] = entry
+    _emb_cache_bytes += blob_len
+
+
 def handle(req):
     recs = req.get("images") or []
     if not recs or len(recs) > a.max_images:
@@ -292,6 +323,19 @@ def handle(req):
         for k, r in enumerate(recs, 1):
             t0 = time.time()
             raw = fetch(r)
+            h = hashlib.sha256(raw).digest()
+            cached = _cache_get(h)
+            if cached is not None:
+                rows, hash_u64, g, blob = cached
+                total += rows
+                if total > limit:
+                    raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"
+                                      % (limit, k, len(recs), total))
+                ms = 1e3 * (time.time() - t0)
+                blobs.append(blob)
+                out.append({"rows": rows, "hash": hash_u64, "grid": g, "ms": round(ms, 1), "bytes": len(raw)})
+                log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({rows} rows) in {ms:.1f} ms (cache hit)")
+                continue
             patches, types, grid = measure(raw)
             total += types.numel()
             if total > limit:  # stop here, before the ViT runs on this image: it and the rest are never encoded
@@ -301,10 +345,11 @@ def handle(req):
             assert span.shape[0] == types.numel(), (span.shape, types.numel())
             torch.cuda.synchronize()
             ms = 1e3 * (time.time() - t0)
-            blobs.append(span.view(torch.int16).cpu().numpy().tobytes())
-            h = hashlib.sha256(raw).digest()
-            out.append({"rows": span.shape[0], "hash": int.from_bytes(h[:8], "little"), "grid": g, "ms": round(ms, 1),
-                        "bytes": len(raw)})
+            blob = span.view(torch.int16).cpu().numpy().tobytes()
+            hash_u64 = int.from_bytes(h[:8], "little")
+            _cache_put(h, (span.shape[0], hash_u64, g, blob))
+            blobs.append(blob)
+            out.append({"rows": span.shape[0], "hash": hash_u64, "grid": g, "ms": round(ms, 1), "bytes": len(raw)})
             log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({span.shape[0]} rows) in {ms:.0f} ms")
     return out, b"".join(blobs)
 

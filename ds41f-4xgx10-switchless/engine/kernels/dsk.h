@@ -289,6 +289,10 @@ void gemm_fp8_p(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* segs,
 // out = bf16(((p0 + p1) + p2) + p3), fp32 sums of the bf16 partials p_k = part + k * slot (n elements
 // each, n a multiple of 8), rounded once: the reduce-scatter's sum, for partials made on one rank.
 void sum4_bf16_p(const __nv_bfloat16* part, size_t slot, size_t n, __nv_bfloat16* out, cudaStream_t st);
+// Fused 4-rank wo_b GEMM + rank-order bf16 sum4 (bit-exact with 4x gemm_fp8_p + sum4_bf16_p; zero p.part DRAM).
+void gemm_fp8_sum4_p(const uint8_t* xq0, const uint8_t* xs0, size_t xq_rank_stride, size_t xs_rank_stride,
+                     int M, const uint8_t* W0, const uint8_t* S0, size_t w_rank_stride, size_t s_rank_stride,
+                     int N, int K, __nv_bfloat16* out, cudaStream_t st, int variant = 0);
 // The shared expert's w1/w3 (each [N][K], N a multiple of 64) with SwiGLU, bf16 rounding and act_quant
 // fused: hq [M][N] e4m3, hs [M][N/32] ue8m0, ready for w2's gemm_fp8_p.
 void gemm_fp8_swiglu_p(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* w1, const uint8_t* s1,
@@ -304,6 +308,11 @@ void gemm_bf16_rows_p(const __nv_bfloat16* x, int M, int K, const uint16_t* W0, 
 // act_quant(y) into q/qs. N and group_rows multiples of 128.
 void gemm_woa_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, int group_rows,
                 __nv_bfloat16* y, uint8_t* q, uint8_t* qs, cudaStream_t st);
+// Split-half wo_a: computes 4 * split_h rows (rows [r*split_q + split_off, +split_h) for r=0..3) packed
+// contiguously into q/qs so alltoall_rows overlaps with the second half of wo_a.
+void gemm_woa_split_p(const __nv_bfloat16* x, int split_q, int split_off, int split_h, int M_total,
+                      const uint8_t* W, const uint8_t* S, int N, int K, int group_rows,
+                      uint8_t* q, uint8_t* qs, cudaStream_t st);
 
 // wide64: gemv_fp8w_f32's matrix (FP8 L1 tiles, [N/32][K/32] scales, widened to bf16) as a GEMM, fp32 out, for
 // up to 128 rows in one read of W (DSpark's FP8 head in the one-pass drafter). N a multiple of 64.
@@ -343,7 +352,10 @@ struct MoePCfg {
   int phases = 31;               // 1 bucketing, 2 shared expert, 4 routed up, 8 routed down, 16 combine
   cudaStream_t side = nullptr;   // if set, the shared expert's GEMMs run there, beside the routed experts
   int col0 = 0, cols = 0;        // down and combine: output columns [col0, col0 + cols) (0: all), multiples of 128
+  bool l2down = false;           // true when caller follows with moe_down_l2 + moe_l2_combine_rs
 };
+void moe_shared_rows(const uint8_t* xq, const uint8_t* xs, int row0, int nrows, int M, int E,
+                     const MoeWeights& w, void* ws, cudaStream_t st);
 void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, int E,
                  const MoeWeights& w, void* ws, float* y, cudaStream_t st, MoePCfg cfg = MoePCfg{});
 // Whether moe_prefill runs the combine inside the down kernel at M rows (outputs kept in L2).
@@ -356,6 +368,58 @@ bool moe_prefill_fuses(int M);
 // memory. One kernel of `blocks` blocks of 256 threads on st, every rank in the same order.
 void moe_combine_rs(const comm::DevChannel& ch, void* ws, int M, int E, int rq, int col0, int cols,
                     __nv_bfloat16* out, size_t ld_out, cudaStream_t st, int blocks = 32);
+// L2-resident column-grouped MoE down + reduce-scatter (reuses the start of moe_ws's dout, 0 extra VRAM).
+// mode 1: ping-pong 2 buffers in persisting L2; mode 2: single persisting L2 buffer + staged DRAM RS.
+int moe_l2_group_cols(int M, int mode, size_t max_persist_bytes);
+float* moe_l2_accum_buf(void* ws, int M, int E);
+void moe_down_l2(const MoeWeights& w, void* ws, int M, int E, int col0, int cols, float* y_grp, cudaStream_t st);
+// Explicit 128-row MoE up / L2-down test hooks (also controlled via DSGB10_PF_UP128 env in moe_prefill/moe_down_l2).
+void moe_prefill_128(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, int E,
+                     const MoeWeights& w, void* ws, cudaStream_t st, int phases = 1 | 4, int tord = 0);
+void moe_down_l2_128(const MoeWeights& w, void* ws, int M, int E, int col0, int cols, float* y_grp, cudaStream_t st);
+int moe_up128_mode();
+int moe_down_v2_mode();
+int moe_up_v2_mode();
+void moe_prefill_upv2(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, int E,
+                      const MoeWeights& w, void* ws, cudaStream_t st, int phases = 1 | 4, int tord = -1);
+void moe_down_l2_v2(const MoeWeights& w, void* ws, int M, int E, int col0, int cols, void* y_grp, bool fp16_y, cudaStream_t st);
+void moe_l2_stage_bf16_f16(void* ws, int M, int E, int col0, int cols, void* y_grp, __nv_bfloat16* y_stage,
+                           size_t ld_stage, cudaStream_t st);
+void moe_l2_pack_post_bf16(const comm::DevChannel& ch, void* ws, int M, int E, int rq, int col0, int cols,
+                           void* y_grp, bool fp16_y, cudaStream_t st, int blocks = 48);
+void moe_rs_recv_bf16(const comm::DevChannel& ch, int M, int rq, int col0, int cols,
+                      __nv_bfloat16* out, size_t ld_out, cudaStream_t st, int blocks = 16);
+void moe_l2_pack_only_bf16(const comm::DevChannel& ch, void* ws, int M, int E, int rq, int col0, int cols,
+                           void* y_grp, bool fp16_y, uint32_t seq_off, cudaStream_t st, int blocks = 48);
+void moe_rs_post_only_bf16(const comm::DevChannel& ch, int rq, int cols, uint32_t seq_off, cudaStream_t st);
+void moe_rs_wait_bf16(const comm::DevChannel& ch, uint32_t seq_off, cudaStream_t st);
+void moe_rs_reduce_bf16(const comm::DevChannel& ch, int M, int rq, int col0, int cols,
+                        __nv_bfloat16* out, size_t ld_out, uint32_t seq_off, bool do_finish,
+                        cudaStream_t st, int blocks = 16);
+// Wave-2 5B: configurable y_mode (0=FP32 exact, 1=FP16, 2=native Blackwell BF16 atomic) + gcols=320/512 + sub-row direct RS
+void moe_down_l2_v2_ym(const MoeWeights& w, void* ws, int M, int E, int col0, int cols, void* y_grp, int y_mode, cudaStream_t st);
+void moe_l2_stage_bf16_bf16(void* ws, int M, int E, int col0, int cols, void* y_grp, __nv_bfloat16* y_stage,
+                            size_t ld_stage, cudaStream_t st);
+void moe_l2_pack_post_bf16_ym(const comm::DevChannel& ch, void* ws, int M, int E, int rq, int col0, int cols,
+                              void* y_grp, int y_mode, cudaStream_t st, int blocks = 48, int r_beg = 0, int r_cnt = 0);
+void moe_l2_pack_only_bf16_ym(const comm::DevChannel& ch, void* ws, int M, int E, int rq, int col0, int cols,
+                              void* y_grp, int y_mode, uint32_t seq_off, cudaStream_t st, int blocks = 48,
+                              int r_beg = 0, int r_cnt = 0);
+void moe_rs_reduce_bf16_sub(const comm::DevChannel& ch, int M, int rq, int col0, int cols,
+                            __nv_bfloat16* out, size_t ld_out, uint32_t seq_off, bool do_finish,
+                            cudaStream_t st, int blocks = 16, int r_beg = 0, int r_cnt = 0);
+void moe_l2_combine_rs(const comm::DevChannel& ch, void* ws, int M, int E, int rq, int col0, int cols,
+                       float* y_grp, bool last_use, __nv_bfloat16* out, size_t ld_out, cudaStream_t st, int blocks = 16);
+void moe_l2_stage_zero(void* ws, int M, int E, int col0, int cols, float* y_grp, bool last_use, float* y_stage,
+                       size_t ld_stage, cudaStream_t st);
+void moe_stage_rs(const comm::DevChannel& ch, const float* y_stage, size_t ld_stage, int M, int rq, int col0,
+                  int cols, __nv_bfloat16* out, size_t ld_out, cudaStream_t st, int blocks = 16);
+void moe_l2_stage_bf16(void* ws, int M, int E, int col0, int cols, float* y_grp, __nv_bfloat16* y_stage,
+                       size_t ld_stage, cudaStream_t st);
+void moe_stage_rs_bf16(const comm::DevChannel& ch, const __nv_bfloat16* y_stage, size_t ld_stage, int M, int rq,
+                       int col0, int cols, __nv_bfloat16* out, size_t ld_out, cudaStream_t st, int blocks = 16);
+void moe_combine_rs_bf16(const comm::DevChannel& ch, void* ws, int M, int E, int rq, int col0, int cols,
+                         __nv_bfloat16* out, size_t ld_out, cudaStream_t st, int blocks = 32);
 
 // ---- the decode step's L2 prefetch (l2pf.cu) ------------------------------------------------------
 // While a collective, or the attention, leaves DRAM idle, a side stream prefetches into L2 the weights the
@@ -378,7 +442,7 @@ struct L2pfState {  // device memory: how far a layer's windows got (they run in
 // 4 its all-reduce. arrived, finished: the ring's counters (comm::DevChannel::ready and ::seq), which end the
 // prefetch once the window's collective has arrived; nullptr for the attention.
 void l2pf_window(const L2pfTarget (&t)[kL2pfTargets], int layer, int window, int R, const unsigned long long* arrived,
-                 const unsigned long long* finished, L2pfState* state, cudaStream_t s);
+                 const unsigned long long* finished, L2pfState* state, cudaStream_t s, int n_colls = 1);
 // DSGB10_L2PF=SPEC or @FILE (unset: the kernel and launches above, unchanged). With it, every window
 // launches k_l2pf2, which takes its plan (targets) and budgets by row class from device memory, so a running engine
 // can be switched (a paired measurement in one engine start): l2pf_tune_poll() re-reads FILE when it changes.

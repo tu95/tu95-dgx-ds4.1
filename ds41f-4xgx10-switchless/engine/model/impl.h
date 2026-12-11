@@ -308,7 +308,7 @@ struct Model::Impl {
   void attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink* sink, int pos0);
   void indexer(int L, int R, int ctx);
   void ffn(int L, int R, bool dumps, Sink* sink, int pos0);
-  void l2pf(int w, int L, int R);  // Options::l2pf: window w's prefetch of layer L's weights, on sc
+  void l2pf(int w, int L, int R, int n_colls = 1);  // Options::l2pf: window w's prefetch of layer L's weights, on sc
   // The step's device work, from the StepIn ring onwards: eager (flags: dumps, injection, logits) or captured.
   void forward(int R, int ctx, uint32_t flags, Sink* sink, int pos0);
   // its rows through the model: the embedding to this rank's logits (and kFlagLogits' gather)
@@ -337,7 +337,7 @@ struct Model::Impl {
   void prefill_engram(int a, int M, int set);  // the Engram lookups of positions [a, a + M) (hist's tokens)
   void engram_apply_p(int L, int M, int set);
   void boundary_p(int M, const bf16* sub, const bf16* res, const float* post, const float* comb, const float* pre,
-                  bf16* out, int nL, int nh, float* pre_out, float* post_out, float* comb_out);
+                  bf16* out, int nL, int nh, float* pre_out, float* post_out, float* comb_out, int row_off = 0);
   void index_p(int L, int a, int M);
   // win_lo >= 0: CED's decoder replay (the window starts at win_lo with nothing before it; layer 20's
   // compressor ran in the encoder chunks)
@@ -346,7 +346,7 @@ struct Model::Impl {
   void wave_probe(int L, int a, int M);
   // positions [p0, p1) between layer L's ring and the linear window buffer that starts at position base
   void ring_copy(int L, int p0, int p1, int base, bool to_lin);
-  uint64_t prefill(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced);
+  uint64_t prefill(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced, int next_rows = 0);
   // CED (docs/ced.md): layer 20's compressor for an encoder chunk's rows; keeping the chunk's last
   // positions' layer-20 input; the decoder replay of [P - 128, P)
   void ced_project(int M);

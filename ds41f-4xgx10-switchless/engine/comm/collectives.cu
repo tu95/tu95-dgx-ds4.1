@@ -1,3 +1,4 @@
+#include <cstdlib>
 // Standalone collectives on the ring (collectives.h), built from the ring_dev.cuh halves.
 #include "comm/collectives.h"
 #include "comm/ring_dev.cuh"
@@ -198,29 +199,51 @@ __global__ void __launch_bounds__(kThreads) allgather_kernel(DevChannel ch, cons
 // All-gather of more than cap bytes per rank: chunks of up to cap bytes, pipelined one deep like
 // the bulk all-reduce (chunk j + 1 is posted as soon as chunk j has arrived, and chunk j is copied
 // out while j + 1 travels).
+template <bool kPipe2 = false>
 __global__ void __launch_bounds__(kThreads) allgather_bulk_kernel(DevChannel ch, const uint4* in, uint4* out, size_t nbytes,
                                                                   uint32_t chunk) {
+  static_assert(!kPipe2 || kSlots >= 4, "depth-2 pipeline requires kSlots >= 4");
   const uint64_t s0 = next_seq(ch);
   const uint32_t t0 = blockIdx.x * blockDim.x + threadIdx.x, stride = gridDim.x * blockDim.x;
   const size_t nchunks = (nbytes + chunk - 1) / chunk;
   auto len = [&](size_t j) { return (uint32_t)(nbytes - j * chunk < chunk ? nbytes - j * chunk : chunk); };
-  auto send = [&](size_t j, uint64_t s) {
+  auto copy = [&](size_t j, uint64_t s) {
     const uint32_t chunks = len(j) / 16;
     const uint4* cin = in + j * (chunk / 16);
     uint4* sb = (uint4*)send_buf(ch, s);
     for (uint32_t i = t0; i < chunks; i += stride) sb[i] = cin[i];
-    post_grid(ch, s, len(j));
   };
-  send(0, s0);
+  copy(0, s0);
+  post_grid(ch, s0, len(0));
+  if constexpr (kPipe2) {
+    if (nchunks > 1) {
+      copy(1, s0 + 1);
+      wait_posted(ch, s0);  // ensure all blocks exited post_grid(s0) & reset ch.arrive before post_grid(s0+1)
+      post_grid(ch, s0 + 1, len(1));
+    }
+  }
   for (size_t j = 0; j < nchunks; j++) {
     const uint64_t s = s0 + j;
     wait_all(ch, s);
-    if (j + 1 < nchunks) send(j + 1, s + 1);
+    if constexpr (!kPipe2) {
+      if (j + 1 < nchunks) {
+        copy(j + 1, s + 1);
+        post_grid(ch, s + 1, len(j + 1));
+      }
+    }
     const uint32_t chunks = len(j) / 16;
     for (int k = 0; k < kRanks; k++) {
+      if (k == ch.rank && (const uint8_t*)out + (size_t)k * nbytes == (const uint8_t*)in) continue;
       const uint8_t* p = src(ch, s, k);
       uint4* o = out + ((size_t)k * nbytes + j * chunk) / 16;
       for (uint32_t i = t0; i < chunks; i += stride) o[i] = ld_cv16(p + (size_t)i * 16);
+    }
+    if constexpr (kPipe2) {
+      if (j + 2 < nchunks) {
+        copy(j + 2, s + 2);
+        wait_posted(ch, s + 1);  // ensure all blocks exited post_grid(s+1) & reset ch.arrive
+        post_grid(ch, s + 2, len(j + 2));
+      }
     }
   }
   finish_grid(ch, s0 + nchunks - 1);
@@ -237,10 +260,11 @@ __global__ void __launch_bounds__(kThreads) allgather_bulk_kernel(DevChannel ch,
 // while they reduce s - 1, which a slow block may still do: quarter k is at k len(i), so with a
 // shorter last piece one block's copy lands on another block's part. So the copy first waits until
 // every block has posted s + 1, which each does only after reducing s - 1.
-template <bool kBf16>
+template <bool kBf16, bool kPipe2 = false>
 __global__ void __launch_bounds__(kThreads) reduce_scatter_bulk_kernel(DevChannel ch, const uint8_t* in, size_t ld_in,
                                                                        uint8_t* out, size_t ld_out, uint32_t rows,
                                                                        uint32_t rb, uint32_t piece) {
+  static_assert(!kPipe2 || kSlots >= 4, "depth-2 pipeline requires kSlots >= 4");
   const uint64_t s0 = next_seq(ch);
   const uint32_t t0 = blockIdx.x * blockDim.x + threadIdx.x, stride = gridDim.x * blockDim.x;
   const size_t qbytes = (size_t)rows * rb, npieces = (qbytes + piece - 1) / piece;
@@ -259,19 +283,33 @@ __global__ void __launch_bounds__(kThreads) reduce_scatter_bulk_kernel(DevChanne
   };
   copy(0, s0);
   post_grid(ch, s0, 4 * len(0), kOpReduceScatter);
-  if (npieces > 1) copy(1, s0 + 1);
+  if (npieces > 1) {
+    copy(1, s0 + 1);
+    if constexpr (kPipe2) {
+      wait_posted(ch, s0);
+      post_grid(ch, s0 + 1, 4 * len(1), kOpReduceScatter);
+    }
+  }
   for (size_t i = 0; i < npieces; i++) {
     const uint64_t s = s0 + i;
     wait_all(ch, s);
-    if (i + 1 < npieces) post_grid(ch, s + 1, 4 * len(i + 1), kOpReduceScatter);
+    if constexpr (!kPipe2) {
+      if (i + 1 < npieces) post_grid(ch, s + 1, 4 * len(i + 1), kOpReduceScatter);
+    }
     TEST_STALL(i, npieces);
     const uint32_t pl = len(i) / 16;
     const size_t u0 = i * (piece / 16), qoff = (size_t)ch.rank * pl * 16;
     for (uint32_t j = t0; j < pl; j += stride)
       *(uint4*)(out + at(u0 + j, ld_out)) = reduce16<kBf16>(ch, s, qoff + (size_t)j * 16);
     if (i + 2 < npieces) {
-      if (i > 0) wait_posted(ch, s + 1);  // every block is done with s - 1's send buffer (see above)
-      copy(i + 2, s + 2);
+      if constexpr (kPipe2) {
+        copy(i + 2, s + 2);
+        wait_posted(ch, s + 1);
+        post_grid(ch, s + 2, 4 * len(i + 2), kOpReduceScatter);
+      } else {
+        if (i > 0) wait_posted(ch, s + 1);  // every block is done with s - 1's send buffer (see above)
+        copy(i + 2, s + 2);
+      }
     }
   }
   finish_grid(ch, s0 + npieces - 1);
@@ -283,11 +321,14 @@ struct AgArgs {
   const uint8_t* in[kMaxAgSegs];
   uint8_t* out[kMaxAgSegs];
   size_t bytes[kMaxAgSegs];
+  size_t out_stride[kMaxAgSegs];
   size_t off[kMaxAgSegs + 1];  // stream offset of each segment; off[nseg] = total
   int nseg;
 };
 
+template <bool kPipe2 = false>
 __global__ void __launch_bounds__(kThreads) allgather_multi_kernel(DevChannel ch, AgArgs a, uint32_t chunk) {
+  static_assert(!kPipe2 || kSlots >= 4, "depth-2 pipeline requires kSlots >= 4");
   const uint64_t s0 = next_seq(ch);
   const uint32_t t0 = blockIdx.x * blockDim.x + threadIdx.x, stride = gridDim.x * blockDim.x;
   const size_t total = a.off[a.nseg], nchunks = (total + chunk - 1) / chunk;
@@ -308,11 +349,19 @@ __global__ void __launch_bounds__(kThreads) allgather_multi_kernel(DevChannel ch
   };
   copy(0, s0);
   post_grid(ch, s0, len(0));
-  if (nchunks > 1) copy(1, s0 + 1);
+  if (nchunks > 1) {
+    copy(1, s0 + 1);
+    if constexpr (kPipe2) {
+      wait_posted(ch, s0);
+      post_grid(ch, s0 + 1, len(1));
+    }
+  }
   for (size_t j = 0; j < nchunks; j++) {
     const uint64_t s = s0 + j;
     wait_all(ch, s);
-    if (j + 1 < nchunks) post_grid(ch, s + 1, len(j + 1));
+    if constexpr (!kPipe2) {
+      if (j + 1 < nchunks) post_grid(ch, s + 1, len(j + 1));
+    }
     TEST_STALL(j, nchunks);
     const uint32_t units = len(j) / 16;
     for (int k = 0; k < kRanks; k++) {
@@ -320,10 +369,18 @@ __global__ void __launch_bounds__(kThreads) allgather_multi_kernel(DevChannel ch
       for (uint32_t i = t0; i < units; i += stride) {
         const size_t x = j * chunk + (size_t)i * 16;
         const int g = seg_of(x);
-        *(uint4*)(a.out[g] + k * a.bytes[g] + (x - a.off[g])) = ld_cv16(p + (size_t)i * 16);
+        uint8_t* dst = a.out[g] + (size_t)k * a.out_stride[g] + (x - a.off[g]);
+        if (k == ch.rank && dst == a.in[g] + (x - a.off[g])) continue;
+        *(uint4*)dst = ld_cv16(p + (size_t)i * 16);
       }
     }
-    if (j + 2 < nchunks) copy(j + 2, s + 2);
+    if (j + 2 < nchunks) {
+      copy(j + 2, s + 2);
+      if constexpr (kPipe2) {
+        wait_posted(ch, s + 1);
+        post_grid(ch, s + 2, len(j + 2));
+      }
+    }
   }
   finish_grid(ch, s0 + nchunks - 1);
 }
@@ -340,7 +397,9 @@ struct A2aArgs {
 
 constexpr int kA2aThreads = 256;
 
+template <bool kPipe2 = false>
 __global__ void __launch_bounds__(kA2aThreads) alltoall_rows_kernel(DevChannel ch, A2aArgs a, uint32_t piece) {
+  static_assert(!kPipe2 || kSlots >= 4, "depth-2 pipeline requires kSlots >= 4");
   const uint64_t s0 = next_seq(ch);
   const uint32_t t0 = blockIdx.x * blockDim.x + threadIdx.x, stride = gridDim.x * blockDim.x;
   const size_t qbytes = a.off[a.nseg], npieces = (qbytes + piece - 1) / piece;
@@ -370,11 +429,19 @@ __global__ void __launch_bounds__(kA2aThreads) alltoall_rows_kernel(DevChannel c
   };
   copy(0, s0);
   post_grid(ch, s0, 4 * len(0), kOpReduceScatter);
-  if (npieces > 1) copy(1, s0 + 1);
+  if (npieces > 1) {
+    copy(1, s0 + 1);
+    if constexpr (kPipe2) {
+      wait_posted(ch, s0);
+      post_grid(ch, s0 + 1, 4 * len(1), kOpReduceScatter);
+    }
+  }
   for (size_t i = 0; i < npieces; i++) {
     const uint64_t s = s0 + i;
     wait_all(ch, s);
-    if (i + 1 < npieces) post_grid(ch, s + 1, 4 * len(i + 1), kOpReduceScatter);
+    if constexpr (!kPipe2) {
+      if (i + 1 < npieces) post_grid(ch, s + 1, 4 * len(i + 1), kOpReduceScatter);
+    }
     TEST_STALL(i, npieces);
     const uint32_t pl = len(i) / 16;
     const size_t qoff = (size_t)ch.rank * pl * 16;
@@ -390,8 +457,14 @@ __global__ void __launch_bounds__(kA2aThreads) alltoall_rows_kernel(DevChannel c
       for (int k = 0; k < kRanks; k++) *(uint4*)(a.out[g] + k * qs + oo) = v[k];
     }
     if (i + 2 < npieces) {
-      if (i > 0) wait_posted(ch, s + 1);  // every block is done with s - 1's send buffer (see above)
-      copy(i + 2, s + 2);
+      if constexpr (kPipe2) {
+        copy(i + 2, s + 2);
+        wait_posted(ch, s + 1);
+        post_grid(ch, s + 2, 4 * len(i + 2), kOpReduceScatter);
+      } else {
+        if (i > 0) wait_posted(ch, s + 1);  // every block is done with s - 1's send buffer (see above)
+        copy(i + 2, s + 2);
+      }
     }
   }
   finish_grid(ch, s0 + npieces - 1);
@@ -420,10 +493,29 @@ void check_size(const DevChannel& ch, size_t bytes, size_t align = 16) {
     die("comm: collective of %zu bytes (a multiple of %zu, at most %u)", bytes, align, ch.cap);
 }
 
+static bool ring_pipe_enabled() {
+  static const bool en = [] {
+    if (const char* e = std::getenv("DSGB10_RING_PIPE")) return *e && std::atoi(e) != 0;
+    if (const char* f = std::getenv("DSGB10_RING_FAST")) return *f && std::atoi(f) != 0;
+    return false;
+  }();
+  return en;
+}
+
+static uint32_t bulk_chunk_for(uint32_t cap, uint32_t mask) {
+  static const uint32_t env_c = [] {
+    const char* e = std::getenv("DSGB10_BULK_CHUNK");
+    return e ? (uint32_t)std::atol(e) : 0u;
+  }();
+  uint32_t c = (env_c && env_c < cap) ? env_c : cap;
+  c &= ~mask;
+  return c ? c : (cap & ~mask);
+}
+
 template <bool kBf16>
 void bulk(const DevChannel& ch, const void* in, void* out, size_t bytes, cudaStream_t st, int blocks) {
   if (bytes % 64 || !bytes) die("comm: bulk all-reduce of %zu bytes (a multiple of 64)", bytes);
-  const uint32_t chunk = ch.cap & ~63u;
+  const uint32_t chunk = bulk_chunk_for(ch.cap, 63u);
   blocks = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
   allreduce_bulk_kernel<kBf16><<<blocks, kThreads, 0, st>>>(ch, (const uint4*)in, (uint4*)out, bytes, chunk);
   CUDA_CHECK(cudaGetLastError());
@@ -437,8 +529,12 @@ void rs_bulk(const DevChannel& ch, const void* in, size_t ld_in, void* out, size
     die("comm: bulk reduce-scatter of %zu rows of %zu bytes per quarter (a multiple of 16)", rows, rb);
   const uint32_t piece = (ch.cap / 4) & ~63u;
   blocks = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
-  reduce_scatter_bulk_kernel<kBf16><<<blocks, kThreads, 0, st>>>(ch, (const uint8_t*)in, ld_in, (uint8_t*)out, ld_out,
-                                                                  (uint32_t)rows, (uint32_t)rb, piece);
+  if (ring_pipe_enabled())
+    reduce_scatter_bulk_kernel<kBf16, true><<<blocks, kThreads, 0, st>>>(ch, (const uint8_t*)in, ld_in, (uint8_t*)out,
+                                                                         ld_out, (uint32_t)rows, (uint32_t)rb, piece);
+  else
+    reduce_scatter_bulk_kernel<kBf16, false><<<blocks, kThreads, 0, st>>>(ch, (const uint8_t*)in, ld_in, (uint8_t*)out,
+                                                                          ld_out, (uint32_t)rows, (uint32_t)rb, piece);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -472,7 +568,10 @@ void allreduce_f32(const DevChannel& ch, const float* in, float* out, size_t n, 
 void allgather(const DevChannel& ch, const void* in, void* out, size_t nbytes, cudaStream_t st) {
   if (nbytes > ch.cap) {
     if (nbytes % 16) die("comm: all-gather of %zu bytes (a multiple of 16)", nbytes);
-    allgather_bulk_kernel<<<16, kThreads, 0, st>>>(ch, (const uint4*)in, (uint4*)out, nbytes, ch.cap & ~63u);
+    if (ring_pipe_enabled())
+      allgather_bulk_kernel<true><<<16, kThreads, 0, st>>>(ch, (const uint4*)in, (uint4*)out, nbytes, ch.cap & ~63u);
+    else
+      allgather_bulk_kernel<false><<<16, kThreads, 0, st>>>(ch, (const uint4*)in, (uint4*)out, nbytes, ch.cap & ~63u);
   } else {
     check_size(ch, nbytes);
     allgather_kernel<<<grid_for(nbytes), block_for(nbytes), 0, st>>>(ch, (const uint4*)in, (uint4*)out, (uint32_t)nbytes);
@@ -507,7 +606,7 @@ void allreduce_bulk_f32_bf16(const DevChannel& ch, const float* in, __nv_bfloat1
   const size_t bytes = n * 4;
   // every chunk's quarter must be whole 16-byte units of bf16: chunks of a multiple of 128 bytes
   if (bytes % 128 || !bytes) die("comm: bulk all-reduce to bf16 of %zu bytes (a multiple of 128)", bytes);
-  const uint32_t chunk = ch.cap & ~127u;
+  const uint32_t chunk = bulk_chunk_for(ch.cap, 127u);
   blocks = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
   allreduce_bulk_f32_bf16_kernel<<<blocks, kThreads, 0, st>>>(ch, (const uint4*)in, (uint2*)out, bytes, chunk);
   CUDA_CHECK(cudaGetLastError());
@@ -541,10 +640,14 @@ void allgather_multi(const DevChannel& ch, const AgSeg* segs, int nseg, cudaStre
   for (int g = 0; g < nseg; ++g) {
     if (segs[g].bytes % 16 || !segs[g].bytes) die("comm: all-gather segment of %zu bytes (a multiple of 16)", segs[g].bytes);
     a.in[g] = (const uint8_t*)segs[g].in, a.out[g] = (uint8_t*)segs[g].out, a.bytes[g] = segs[g].bytes;
+    a.out_stride[g] = segs[g].out_stride ? segs[g].out_stride : segs[g].bytes;
     a.off[g + 1] = a.off[g] + segs[g].bytes;
   }
   blocks = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
-  allgather_multi_kernel<<<blocks, kThreads, 0, st>>>(ch, a, ch.cap & ~63u);
+  if (ring_pipe_enabled())
+    allgather_multi_kernel<true><<<blocks, kThreads, 0, st>>>(ch, a, ch.cap & ~63u);
+  else
+    allgather_multi_kernel<false><<<blocks, kThreads, 0, st>>>(ch, a, ch.cap & ~63u);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -561,7 +664,10 @@ void alltoall_rows(const DevChannel& ch, const A2aSeg* segs, int nseg, int rows,
     a.off[g + 1] = a.off[g] + (size_t)rows * e.rb;
   }
   blocks = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
-  alltoall_rows_kernel<<<blocks, kA2aThreads, 0, st>>>(ch, a, (ch.cap / 4) & ~63u);
+  if (ring_pipe_enabled())
+    alltoall_rows_kernel<true><<<blocks, kA2aThreads, 0, st>>>(ch, a, (ch.cap / 4) & ~63u);
+  else
+    alltoall_rows_kernel<false><<<blocks, kA2aThreads, 0, st>>>(ch, a, (ch.cap / 4) & ~63u);
   CUDA_CHECK(cudaGetLastError());
 }
 

@@ -31,3 +31,7 @@ target_link_libraries(bench_chain dsk_kernels dsattn)
 # lossless weight compression benches (docs/engine.md; stack5.md): bench only
 add_executable(bench_wcomp tests/bench_wcomp.cu)
 target_link_libraries(bench_wcomp dsk_kernels)
+
+# Prefill optimization bit-exact verification & A/B microbench
+add_executable(pf_opt_test tests/pf_opt_test.cu)
+target_link_libraries(pf_opt_test dsk_kernels dsattn)

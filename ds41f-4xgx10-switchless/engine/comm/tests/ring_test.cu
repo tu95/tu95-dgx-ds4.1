@@ -897,8 +897,8 @@ void print_trace(Ring& ring, int n) {
     a[0].push_back(d(last));
     a[1].push_back(d(std::max(r.arrive[comm::kWaitPrevA], r.arrive[comm::kWaitPrevB])));
     a[2].push_back(d(std::max(r.arrive[comm::kWaitNextA], r.arrive[comm::kWaitNextB])));
-    a[3].push_back(d(r.arrive[comm::kWaitOpp0]));
-    a[4].push_back(d(r.arrive[comm::kWaitOpp1]));
+    a[3].push_back(std::max(d(r.arrive[comm::kWaitOpp0a]), d(r.arrive[comm::kWaitOpp0b])));
+    a[4].push_back(std::max(d(r.arrive[comm::kWaitOpp1a]), d(r.arrive[comm::kWaitOpp1b])));
     a[5].push_back(d(r.relay[0]));
     a[6].push_back(d(r.relay[1]));
     if (t[s + 1].post) a[7].push_back(((double)t[s + 1].post - (double)last) / 1000.0);
@@ -1118,6 +1118,7 @@ int main(int argc, char** argv) {
     if (a == "--rank" && i + 1 < argc) o.rank = atoi(argv[++i]);
     else if (a == "--fleet" && i + 1 < argc) o.fleet = argv[++i];
     else if (a == "--cap" && i + 1 < argc) o.cap = atol(argv[++i]);
+    else if (a == "--port" && i + 1 < argc) o.port = atoi(argv[++i]);
     else if (a == "--integrity" && i + 1 < argc) integrity_n = atol(argv[++i]);
     else if (a == "--graph-steps" && i + 1 < argc) graph_steps = atoi(argv[++i]);
     else if (a == "--verbose") o.verbose = true;
@@ -1128,6 +1129,7 @@ int main(int argc, char** argv) {
     else if (a == "--direct" && i + 1 < argc) o.direct = atoi(argv[++i]);
     else if (a == "--rs-bal" && i + 1 < argc) o.rs_bal = atoi(argv[++i]);
     else if (a == "--comm-stats" && i + 1 < argc) o.stats_s = atoi(argv[++i]);
+    else if (a == "--cut-from" && i + 1 < argc) o.cut_from = atoi(argv[++i]);
     else if (a == "--bulk-blocks" && i + 1 < argc) bulk_blocks = atoi(argv[++i]);
     else if (a == "--bootstrap-timeout" && i + 1 < argc) o.bootstrap_timeout_s = atoi(argv[++i]);
     else if (a == "--idle-backoff-ms" && i + 1 < argc) o.idle_backoff_ms = atoi(argv[++i]);

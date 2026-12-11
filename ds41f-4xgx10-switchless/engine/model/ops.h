@@ -212,6 +212,11 @@ void engram_combine(const bf16* x, const uint8_t* gath, int R, bf16* y, cudaStre
 // the separate kernels.
 void allreduce_hc(const comm::DevChannel& ch, const void* part, bool f32, int R, const bf16* res, const float* post,
                   const float* comb, const float* pre, bf16* stream, bf16* yraw, bf16* sub, cudaStream_t s);
+// Bulk all-reduce (reduce-scatter + all-gather, f32->bf16 when f32=true) fused with hc_post + hc_pre:
+// eliminates the intermediate sub write/read, stream re-read, and 2 kernel launches per sublayer. Bit-identical.
+void allreduce_bulk_hc(const comm::DevChannel& ch, const void* part, bool f32, int R, const bf16* res, const float* post,
+                       const float* comb, const float* pre, bf16* stream, bf16* yraw, bf16* sub, cudaStream_t s,
+                       int blocks = 48);
 // allreduce_hc with the sublayer's mixes riding along (single-pass mHC needs them only here): chunks
 // [nchunks][R][25] is attn::hc_project of this rank's copy (columns [5120 rank, 5120 rank + 5120) of
 // res); their sum in chunk order is sent with part, the four ranks' sums are added in rank order, and

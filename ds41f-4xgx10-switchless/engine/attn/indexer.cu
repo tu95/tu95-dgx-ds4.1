@@ -190,6 +190,7 @@ __device__ __forceinline__ void score_tile_row(const TileKeys& k, const uint8_t 
                                                uint32_t* hb = nullptr) {
   int g = lane >> 2, t = lane & 3;
   float acc0 = 0.f, acc1 = 0.f;
+  const uint32_t zero_u = 0u;
 #pragma unroll
   for (int nt = 0; nt < 4; ++nt) {
     int h = nt * 8 + g;
@@ -198,21 +199,41 @@ __device__ __forceinline__ void score_tile_row(const TileKeys& k, const uint8_t 
     float d[4] = {0.f, 0.f, 0.f, 0.f};
     mma_fp4(d, k.k0.x, k.k1.x, k.k0.y, k.k1.y, qv.x, qv.y, k.sa & 0xffff, qs & 0xffff);
     mma_fp4(d, k.k0.z, k.k1.z, k.k0.w, k.k1.w, qv.z, qv.w, k.sa >> 16, qs >> 16);
-    float w0 = sw[nt * 8 + 2 * t], w1 = sw[nt * 8 + 2 * t + 1];
-    acc0 = __fadd_rn(acc0, bfround(__fmul_rn(fmaxf(bfround(d[0]), 0.f), w0)));
-    acc0 = __fadd_rn(acc0, bfround(__fmul_rn(fmaxf(bfround(d[1]), 0.f), w1)));
-    acc1 = __fadd_rn(acc1, bfround(__fmul_rn(fmaxf(bfround(d[2]), 0.f), w0)));
-    acc1 = __fadd_rn(acc1, bfround(__fmul_rn(fmaxf(bfround(d[3]), 0.f), w1)));
+    const float2 ww = *reinterpret_cast<const float2*>(&sw[nt * 8 + 2 * t]);
+    const uint32_t wpk = (__float_as_uint(ww.y) & 0xffff0000u) | (__float_as_uint(ww.x) >> 16);
+    uint32_t d01, d23, u01, u23;
+    asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(d01) : "f"(d[0]), "f"(d[1]));
+    asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(d23) : "f"(d[2]), "f"(d[3]));
+    asm("max.bf16x2 %0, %1, %3; mul.rn.bf16x2 %0, %0, %2;" : "=r"(u01) : "r"(d01), "r"(wpk), "r"(zero_u));
+    asm("max.bf16x2 %0, %1, %3; mul.rn.bf16x2 %0, %0, %2;" : "=r"(u23) : "r"(d23), "r"(wpk), "r"(zero_u));
+    acc0 = __fadd_rn(acc0, __uint_as_float(u01 << 16));
+    acc0 = __fadd_rn(acc0, __uint_as_float(u01 & 0xffff0000u));
+    acc1 = __fadd_rn(acc1, __uint_as_float(u23 << 16));
+    acc1 = __fadd_rn(acc1, __uint_as_float(u23 & 0xffff0000u));
   }
-  acc0 = __fadd_rn(acc0, __shfl_xor_sync(0xffffffffu, acc0, 1));
-  acc0 = __fadd_rn(acc0, __shfl_xor_sync(0xffffffffu, acc0, 2));
-  acc1 = __fadd_rn(acc1, __shfl_xor_sync(0xffffffffu, acc1, 1));
-  acc1 = __fadd_rn(acc1, __shfl_xor_sync(0xffffffffu, acc1, 2));
-  uint32_t key0 = (k.p0 >= 0 && k.p0 < len) ? key_from_bf16(f2bf(acc0)) : 0u;
-  uint32_t key1 = (k.p1 >= 0 && k.p1 < len) ? key_from_bf16(f2bf(acc1)) : 0u;
-  if (t == 0) krow[i0 + g] = (uint16_t)key0;
-  if (t == 1) krow[i0 + 8 + g] = (uint16_t)key1;
-  if (hk && t < 2 && (t ? key1 : key0)) hist_add(hk, t ? key1 : key0);
+  // 2-SHFL bit-exact butterfly: t=0,2 reduce acc0; t=1,3 reduce acc1
+  const float x_me = (t & 1) ? acc1 : acc0;
+  const float x_nb = __shfl_xor_sync(0xffffffffu, (t & 1) ? acc0 : acc1, 1);
+  float sum = __fadd_rn(x_me, x_nb);
+  sum = __fadd_rn(sum, __shfl_xor_sync(0xffffffffu, sum, 2));
+  const int p_mine = (t == 0) ? k.p0 : k.p1;
+  const uint32_t k_mine = (t < 2 && p_mine >= 0 && p_mine < len) ? key_from_bf16(f2bf(sum)) : 0u;
+  // Coalesced 32-byte sector write (8 lanes x uint32_t) instead of 16 scattered u16 stores!
+  const int src_lo = ((lane & 3) << 3) | (lane >> 2);
+  const int src_hi = src_lo + 4;
+  const uint32_t klo = __shfl_sync(0xffffffffu, k_mine, src_lo);
+  const uint32_t khi = __shfl_sync(0xffffffffu, k_mine, src_hi);
+  if (lane < 8) {
+    const uint32_t packed = klo | (khi << 16);
+    if (len >= 65536) __stcs(reinterpret_cast<uint32_t*>(krow + i0) + lane, packed);
+    else reinterpret_cast<uint32_t*>(krow + i0)[lane] = packed;
+  }
+  if (hk && t < 2 && k_mine) hist_add(hk, k_mine);
+  uint32_t key0 = 0u, key1 = 0u;
+  if (brow) {
+    key0 = __shfl_sync(0xffffffffu, k_mine, (g << 2) | 0);
+    key1 = __shfl_sync(0xffffffffu, k_mine, (g << 2) | 1);
+  }
   if (brow) {  // block maxima over g (lanes 4g): blocks i0/8 and i0/8 + 1
 #pragma unroll
     for (int o = 4; o < 32; o <<= 1) {
@@ -426,8 +447,9 @@ __device__ __forceinline__ void select_bins(const SelectArgs& a, int r, int lo, 
     if (bmax) {  // the blocks that reach the bin, in order (each holds a candidate, so at most cap)
       const int nb = (n + 7) / 8;
       uint32_t nl = 0;
-      __shared__ uint32_t nlow;  // listed blocks below 65536: blist is ascending, so they are its prefix
-      if (tid == 0) nlow = 0;
+      // Ascending blist supports up to 16 * 65536 blocks = 8.39M positions with 0 extra candidate SMEM.
+      __shared__ uint32_t hi_end[16];
+      if (tid < 16) hi_end[tid] = 0;
       __syncthreads();
       for (int base = 0; base < nb; base += kSelChunk) {
         const int b0 = base + tid * kSelPer;
@@ -439,16 +461,27 @@ __device__ __forceinline__ void select_bins(const SelectArgs& a, int r, int lo, 
         for (uint32_t t = sel; t; t &= t - 1)
           if (o < (uint32_t)cap) {
             const uint32_t blk = b0 + __ffs(t) - 1;
-            if (blk < 65536u) atomicAdd(&nlow, 1u);
+            const uint32_t hb = blk >> 16;
+            if (hb < 16u) atomicAdd(&hi_end[hb], 1u);
             blist[o++] = (uint16_t)(blk & 0xFFFFu);
           }
         nl += tot;
       }
       __syncthreads();
+      if (tid == 0) {
+        uint32_t acc = 0;
+        for (int h = 0; h < 16; ++h) { acc += hi_end[h]; hi_end[h] = acc; }
+      }
+      __syncthreads();
       nl = min(nl, (uint32_t)cap);
       for (uint32_t base = 0; base < nl; base += kSelThreads) {  // a thread: a listed block's keys
         const uint32_t i = base + tid;
-        const int i0 = i < nl ? (int)((blist[i] | (i >= nlow ? 0x10000u : 0u)) * 8) : 0;
+        uint32_t blk_hi = 0;
+        if (i < nl) {
+#pragma unroll
+          for (int h = 0; h < 15; ++h) blk_hi += (i >= hi_end[h]);
+        }
+        const int i0 = i < nl ? (int)((blist[i] | (blk_hi << 16)) * 8) : 0;
         uint32_t k[8] = {}, c = 0;
         if (i < nl) {
           load8<kL2>(row, i0, k);
@@ -785,7 +818,8 @@ __global__ void __launch_bounds__(kSelThreads) index_dense_kernel(IndexDenseArgs
       wq = wn;
     }
     __syncthreads();
-    for (; c < nchunks; c += stride) {
+    int c_it = 0;
+    for (; c < nchunks; c += stride, ++c_it) {
       const int i0 = c * kDensePos + warp * 16;
       TileKeys nxt = cur;
       if (c + stride < nchunks) nxt = load_tile(s, e0, rb, i0 + stride * kDensePos, n, 0, lane);
@@ -795,6 +829,20 @@ __global__ void __launch_bounds__(kSelThreads) index_dense_kernel(IndexDenseArgs
                          s.keys + (size_t)r * s.keys_stride, s.bkeys ? s.bkeys + (size_t)r * s.bkeys_stride : nullptr, lane,
                          hk + (r - q0) * 1024, pool ? hb + (r - q0) * 1024 : nullptr);
       cur = nxt;
+      // Flush packed u16 SMEM histograms every 200 chunks (<= 51200 keys < 65535) to prevent overflow at 5M+
+      if (c_it == 199 && c + stride < nchunks) {
+        __syncthreads();
+        for (int r = r0; r < r1; ++r) {
+          hist_flush(hk[(r - q0) * 1024 + tid], gk + r * 2048 + 2 * tid);
+          hk[(r - q0) * 1024 + tid] = 0;
+          if (pool) {
+            hist_flush(hb[(r - q0) * 1024 + tid], gb + r * 2048 + 2 * tid);
+            hb[(r - q0) * 1024 + tid] = 0;
+          }
+        }
+        __syncthreads();
+        c_it = -1;
+      }
     }
     __syncthreads();
     for (int r = r0; r < r1; ++r) {
@@ -986,7 +1034,7 @@ void index_dense(const uint16_t* iq_pre, const float* wproj, const int* pos, con
                  IndexSel top, IndexSel pool, uint32_t* scratch, bool pdl, cudaStream_t s, int cand) {
   int padded = (max_scan + kScorePos - 1) / kScorePos * kScorePos;
   if (rows < 1 || rows > kMaxDecodeRows || keys_stride < padded || !bkeys || bkeys_stride < padded / 8 ||
-      bkeys_stride > 131072)  // select_bins lists blocks by 16-bit index plus a prefix split (17 bits)
+      bkeys_stride > 1048576)  // select_bins lists blocks with hi_end[16] (20 bits = 8.39M positions)
     die("index_dense: %d rows, strides %d/%d for %d", rows, keys_stride, bkeys_stride, max_scan);
   const int sms = dense_sms();
   const IndexScan whole{};

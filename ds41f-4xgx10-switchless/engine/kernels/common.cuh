@@ -46,6 +46,10 @@ __device__ __forceinline__ uint32_t e2m1x4_expand(uint32_t v16) {
   uint32_t p = __byte_perm(v16, 0, 0x1100);  // bytes: b0 b0 b1 b1
   return ((p << 2) & 0x003C003Cu) | ((p >> 2) & 0x3C003C00u);
 }
+__device__ __forceinline__ uint32_t e2m1x4_expand_hi(uint32_t v32) {
+  uint32_t p = __byte_perm(v32, 0, 0x3322);  // bytes: b2 b2 b3 b3 (zero shift!)
+  return ((p << 2) & 0x003C003Cu) | ((p >> 2) & 0x3C003C00u);
+}
 
 // ue8m0 byte -> 2^(e-127) as fp32 (e >= 1).
 __device__ __forceinline__ float ue8m0_to_f32(uint32_t e) { return __uint_as_float(e << 23); }

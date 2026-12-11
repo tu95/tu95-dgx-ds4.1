@@ -1,3 +1,4 @@
+#include <cstdlib>
 // Collectives fused with the work around them (ops.h), from the ring_dev.cuh halves: each kernel
 // copies this rank's contribution, posts it, lets the next kernel launch (PDL: the following GEMV
 // loads its first weights while the contributions travel), waits, and consumes the four
@@ -424,6 +425,133 @@ void launch_allreduce_hc(const comm::DevChannel& ch, const void* part, int R, co
                  reinterpret_cast<uint16_t*>(yraw), reinterpret_cast<uint16_t*>(sub));
 }
 
+
+// Bulk all-reduce (reduce-scatter + all-gather) fused with hc_post + hc_pre.
+// Bit-identical to comm::allreduce_bulk_{bf16,f32_bf16} + attn::hc_post + attn::hc_pre.
+// When nchunks > 1, chunk i's hc_post+hc_pre runs overlapped with chunk i+1's reduce-scatter.
+template <bool kF32>
+__global__ void __launch_bounds__(256)
+    k_allreduce_bulk_hc(comm::DevChannel ch, const uint8_t* __restrict__ part, size_t nbytes, uint32_t chunk,
+                        const uint16_t* __restrict__ res, const float* __restrict__ post,
+                        const float* __restrict__ comb, const float* __restrict__ pre,
+                        uint16_t* __restrict__ stream, uint16_t* __restrict__ yraw, uint16_t* __restrict__ sub) {
+  static_assert(comm::kSlots >= 3, "bulk_hc needs 3 ring slots");
+  constexpr int ES = kF32 ? 4 : 2;
+  constexpr int N = kF32 ? 4 : 8;
+  using Vec = BfVec<N>;
+  const uint64_t s0 = comm::next_seq(ch);
+  const uint32_t t0 = blockIdx.x * blockDim.x + threadIdx.x, stride = gridDim.x * blockDim.x;
+  const size_t nchunks = (nbytes + chunk - 1) / chunk;
+  auto len = [&](size_t i) { return (uint32_t)(nbytes - i * chunk < chunk ? nbytes - i * chunk : chunk); };
+
+  auto scatter = [&](size_t i, uint64_t s) {
+    const uint32_t units = len(i) / 16;
+    const uint4* cin = reinterpret_cast<const uint4*>(part) + i * (chunk / 16);
+    uint4* sb = reinterpret_cast<uint4*>(comm::send_buf(ch, s));
+    for (uint32_t j = t0; j < units; j += stride) sb[j] = cin[j];
+    comm::post_grid(ch, s, len(i), comm::kOpReduceScatter);
+  };
+
+  auto reduce = [&](size_t i, uint64_t s) {
+    const uint32_t qchunks = len(i) / 64;
+    comm::wait_all(ch, s);
+    const size_t qoff = (size_t)ch.rank * qchunks * 16;
+    Vec* red = reinterpret_cast<Vec*>(comm::send_buf(ch, s + 1));
+    if constexpr (kF32) {
+      for (uint32_t j = t0; j < qchunks; j += stride) {
+        const float4 a = comm::sum4_f32(ch, s, qoff + (size_t)j * 16);
+        const float f[4] = {a.x, a.y, a.z, a.w};
+        red[j] = pack_bf16<4>(f);
+      }
+      comm::post_grid(ch, s + 1, qchunks * 8);
+    } else {
+      for (uint32_t j = t0; j < qchunks; j += stride) {
+        float f[8];
+        comm::sum8_bf16(ch, s, qoff + (size_t)j * 16, f);
+        red[j] = pack_bf16<8>(f);
+      }
+      comm::post_grid(ch, s + 1, qchunks * 16);
+    }
+  };
+
+  auto gather_hc = [&](size_t i, uint64_t s) {
+    const uint32_t qchunks = len(i) / 64;
+    const size_t base_elem = (i * (size_t)chunk) / ES;
+    for (int k = 0; k < kRanks; ++k) {
+      const Vec* p = reinterpret_cast<const Vec*>(comm::src(ch, s + 1, k));
+      for (uint32_t j = t0; j < qchunks; j += stride) {
+        const Vec v_bf = __ldcv(p + j);
+        const size_t elem = base_elem + ((size_t)k * qchunks + j) * N;
+        const int r = (int)(elem / kDim);
+        const int d0 = (int)(elem % kDim);
+        if (sub) *reinterpret_cast<Vec*>(sub + (size_t)r * kDim + d0) = v_bf;
+        Vec xin[kHc];
+#pragma unroll
+        for (int c = 0; c < kHc; ++c)
+          xin[c] = *reinterpret_cast<const Vec*>(res + (size_t)r * kHcDim + (size_t)c * kDim + d0);
+        const float po0 = __ldg(post + r * kHc + 0), po1 = __ldg(post + r * kHc + 1);
+        const float po2 = __ldg(post + r * kHc + 2), po3 = __ldg(post + r * kHc + 3);
+        const float* cbr = comb + r * kHc * kHc;
+        float pr0 = 0.f, pr1 = 0.f, pr2 = 0.f, pr3 = 0.f;
+        if (yraw) {
+          pr0 = __ldg(pre + r * kHc + 0); pr1 = __ldg(pre + r * kHc + 1);
+          pr2 = __ldg(pre + r * kHc + 2); pr3 = __ldg(pre + r * kHc + 3);
+        }
+        Vec yout[kHc];
+        Vec yro;
+        uint16_t* v_u = (uint16_t*)&v_bf;
+        uint16_t* x0_u = (uint16_t*)&xin[0];
+        uint16_t* x1_u = (uint16_t*)&xin[1];
+        uint16_t* x2_u = (uint16_t*)&xin[2];
+        uint16_t* x3_u = (uint16_t*)&xin[3];
+        uint16_t* o0_u = (uint16_t*)&yout[0];
+        uint16_t* o1_u = (uint16_t*)&yout[1];
+        uint16_t* o2_u = (uint16_t*)&yout[2];
+        uint16_t* o3_u = (uint16_t*)&yout[3];
+        uint16_t* yr_u = (uint16_t*)&yro;
+#pragma unroll
+        for (int m = 0; m < N; ++m) {
+          const float vm = bf2f(v_u[m]);
+          const float x0 = bf2f(x0_u[m]), x1 = bf2f(x1_u[m]), x2 = bf2f(x2_u[m]), x3 = bf2f(x3_u[m]);
+          float a0 = __fadd_rn(__fadd_rn(__fadd_rn(__fmul_rn(__ldg(cbr + 0), x0), __fmul_rn(__ldg(cbr + 4), x1)),
+                                         __fmul_rn(__ldg(cbr + 8), x2)), __fmul_rn(__ldg(cbr + 12), x3));
+          float a1 = __fadd_rn(__fadd_rn(__fadd_rn(__fmul_rn(__ldg(cbr + 1), x0), __fmul_rn(__ldg(cbr + 5), x1)),
+                                         __fmul_rn(__ldg(cbr + 9), x2)), __fmul_rn(__ldg(cbr + 13), x3));
+          float a2 = __fadd_rn(__fadd_rn(__fadd_rn(__fmul_rn(__ldg(cbr + 2), x0), __fmul_rn(__ldg(cbr + 6), x1)),
+                                         __fmul_rn(__ldg(cbr + 10), x2)), __fmul_rn(__ldg(cbr + 14), x3));
+          float a3 = __fadd_rn(__fadd_rn(__fadd_rn(__fmul_rn(__ldg(cbr + 3), x0), __fmul_rn(__ldg(cbr + 7), x1)),
+                                         __fmul_rn(__ldg(cbr + 11), x2)), __fmul_rn(__ldg(cbr + 15), x3));
+          uint16_t b0 = f2bf(__fadd_rn(__fmul_rn(po0, vm), a0));
+          uint16_t b1 = f2bf(__fadd_rn(__fmul_rn(po1, vm), a1));
+          uint16_t b2 = f2bf(__fadd_rn(__fmul_rn(po2, vm), a2));
+          uint16_t b3 = f2bf(__fadd_rn(__fmul_rn(po3, vm), a3));
+          o0_u[m] = b0; o1_u[m] = b1; o2_u[m] = b2; o3_u[m] = b3;
+          if (yraw) {
+            float q = __fadd_rn(__fmul_rn(pr0, bf2f(b0)), __fmul_rn(pr1, bf2f(b1)));
+            q = __fadd_rn(q, __fmul_rn(pr2, bf2f(b2)));
+            yr_u[m] = f2bf(__fadd_rn(q, __fmul_rn(pr3, bf2f(b3))));
+          }
+        }
+        uint16_t* so = stream + (size_t)r * kHcDim;
+#pragma unroll
+        for (int c = 0; c < kHc; ++c) *reinterpret_cast<Vec*>(so + (size_t)c * kDim + d0) = yout[c];
+        if (yraw) *reinterpret_cast<Vec*>(yraw + (size_t)r * kDim + d0) = yro;
+      }
+    }
+  };
+
+  scatter(0, s0);
+  reduce(0, s0);
+  for (size_t i = 0; i < nchunks; ++i) {
+    const uint64_t s = s0 + 2 * i;
+    comm::wait_all(ch, s + 1);
+    if (i + 1 < nchunks) scatter(i + 1, s + 2);
+    gather_hc(i, s);
+    if (i + 1 < nchunks) reduce(i + 1, s + 2);
+  }
+  comm::finish_grid(ch, s0 + 2 * nchunks - 1);
+}
+
 }  // namespace
 
 void allreduce_hc(const comm::DevChannel& ch, const void* part, bool f32, int R, const bf16* res, const float* post,
@@ -431,6 +559,31 @@ void allreduce_hc(const comm::DevChannel& ch, const void* part, bool f32, int R,
   float *pr = const_cast<float*>(pre), *po = const_cast<float*>(post), *cb = const_cast<float*>(comb);
   if (f32) launch_allreduce_hc<true, false>(ch, part, R, nullptr, 0, nullptr, nullptr, res, pr, po, cb, stream, yraw, sub, s);
   else launch_allreduce_hc<false, false>(ch, part, R, nullptr, 0, nullptr, nullptr, res, pr, po, cb, stream, yraw, sub, s);
+}
+
+
+void allreduce_bulk_hc(const comm::DevChannel& ch, const void* part, bool f32, int R, const bf16* res, const float* post,
+                       const float* comb, const float* pre, bf16* stream, bf16* yraw, bf16* sub, cudaStream_t s,
+                       int blocks) {
+  static const uint32_t env_c = [] {
+    const char* e = std::getenv("DSGB10_BULK_CHUNK");
+    return e ? (uint32_t)std::atol(e) : 0u;
+  }();
+  const uint32_t mask = f32 ? 127u : 63u;
+  uint32_t chunk = (env_c && env_c < ch.cap) ? env_c : ch.cap;
+  chunk &= ~mask;
+  if (!chunk) chunk = ch.cap & ~mask;
+  const size_t nbytes = (size_t)R * kDim * (f32 ? 4 : 2);
+  blocks = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
+  if (f32)
+    k_allreduce_bulk_hc<true><<<blocks, 256, 0, s>>>(
+        ch, static_cast<const uint8_t*>(part), nbytes, chunk, reinterpret_cast<const uint16_t*>(res), post, comb, pre,
+        reinterpret_cast<uint16_t*>(stream), reinterpret_cast<uint16_t*>(yraw), reinterpret_cast<uint16_t*>(sub));
+  else
+    k_allreduce_bulk_hc<false><<<blocks, 256, 0, s>>>(
+        ch, static_cast<const uint8_t*>(part), nbytes, chunk, reinterpret_cast<const uint16_t*>(res), post, comb, pre,
+        reinterpret_cast<uint16_t*>(stream), reinterpret_cast<uint16_t*>(yraw), reinterpret_cast<uint16_t*>(sub));
+  CUDA_CHECK(cudaGetLastError());
 }
 
 void allreduce_hc_mix(const comm::DevChannel& ch, const void* part, bool f32, int R, const float* chunks, int nchunks,

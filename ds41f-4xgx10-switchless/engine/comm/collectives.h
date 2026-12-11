@@ -61,6 +61,7 @@ struct AgSeg {
   const void* in;
   void* out;
   size_t bytes;
+  size_t out_stride = 0;  // 0 -> bytes
 };
 constexpr int kMaxAgSegs = 6;
 void allgather_multi(const DevChannel& ch, const AgSeg* segs, int nseg, cudaStream_t st, int blocks = 16);
