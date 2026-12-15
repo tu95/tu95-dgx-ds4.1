@@ -353,6 +353,7 @@ struct MoePCfg {
   cudaStream_t side = nullptr;   // if set, the shared expert's GEMMs run there, beside the routed experts
   int col0 = 0, cols = 0;        // down and combine: output columns [col0, col0 + cols) (0: all), multiples of 128
   bool l2down = false;           // true when caller follows with moe_down_l2 + moe_l2_combine_rs
+  bool decode_wide = true;       // false in prefill so M<=64 prompt prefill stays 0-bit WK=1 identical
 };
 void moe_shared_rows(const uint8_t* xq, const uint8_t* xs, int row0, int nrows, int M, int E,
                      const MoeWeights& w, void* ws, cudaStream_t st);

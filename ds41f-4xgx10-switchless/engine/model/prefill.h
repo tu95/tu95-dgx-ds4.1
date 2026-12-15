@@ -93,6 +93,18 @@ struct Prefill {
   int e_last = 1;  // the set of the chunk enqueued last: the next chunk's lookups go to the other
   std::vector<uint32_t> ids[2];
   PLayer pl[kLayers];
+  // Static CUDA Graphs for M=1 (slot 0) and M=128 CED replay (slot 1) FFN + distributed wo_b tail
+  cudaGraphExec_t ffn_g[2][kLayers] = {};
+  cudaGraphExec_t wob_g[2][kLayers] = {};
+  uint8_t ffn_seen[2][kLayers] = {};
+  uint8_t wob_seen[2][kLayers] = {};
+  ~Prefill() {
+    for (int m = 0; m < 2; ++m)
+      for (int l = 0; l < kLayers; ++l) {
+        if (ffn_g[m][l]) cudaGraphExecDestroy(ffn_g[m][l]);
+        if (wob_g[m][l]) cudaGraphExecDestroy(wob_g[m][l]);
+      }
+  }
 };
 
 }  // namespace model::detail

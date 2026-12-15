@@ -15,10 +15,10 @@ add_library(dsk_kernels STATIC
 target_include_directories(dsk_kernels PUBLIC ${CMAKE_SOURCE_DIR})
 
 add_executable(test_kernels tests/test_kernels.cu)
-target_link_libraries(test_kernels dsk_kernels)
+target_link_libraries(test_kernels dsk_kernels dsattn)
 
 add_executable(bench_kernels tests/bench_kernels.cu)
-target_link_libraries(bench_kernels dsk_kernels)
+target_link_libraries(bench_kernels dsk_kernels dsattn)
 
 # the prefill attention side (M5, part 2), checked against engine/attn's kernels and reference cases
 add_executable(test_pattn tests/test_pattn.cu)

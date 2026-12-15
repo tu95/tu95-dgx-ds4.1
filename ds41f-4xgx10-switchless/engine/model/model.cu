@@ -155,9 +155,12 @@ int ar_bulk_min(int attn) {
 // 95 = the whole exact wide body, fast. DSGB10_WIDE_EXACT_GQ (0, 2, 4): moe_rows' groups a pass.
 // copy drafts: with DSGB10_EXACT_SOLO (exact_solo(), below) only inside the solo bodies (g_xbody): every other step keeps
 // the kernels of before.
-int wide_exact() {
+int wide_exact(int R = 0) {
   static const int v = getenv("DSGB10_WIDE_EXACT") ? atoi(getenv("DSGB10_WIDE_EXACT")) : 0;
-  return exact_solo() && !g_xbody ? 0 : v;
+  static const int wd_lo = getenv("DSGB10_WIDE_DENSE_RG") ? atoi(getenv("DSGB10_WIDE_DENSE_RG")) : 87;
+  static const int wd_hi = getenv("DSGB10_WIDE_DENSE_RG_HI") ? atoi(getenv("DSGB10_WIDE_DENSE_RG_HI")) : 117; // 1|4|16|32|64 (32=skip wqb)
+  if (exact_solo() && !g_xbody) return (R > 32) ? wd_hi : wd_lo;
+  return v;
 }
 int wide_gq() {
   static const int v = getenv("DSGB10_WIDE_EXACT_GQ") ? atoi(getenv("DSGB10_WIDE_EXACT_GQ")) : 0;
@@ -664,8 +667,8 @@ void Model::Impl::engram_apply(int L, int R) {
   ops::wait_seq(&e_done[e], &in_d->e_wait[e], st);
   comm::allgather(ch, e_send[e], e_gath, engram_seg(R), st);
   ops::engram_pack(e_gath, e_off[e], R, e_xq, e_xs, st);
-  const int eg = R > kDecodeRows ? ((wide_exact() & 16) ? kDecodeRows : 0) : R > dsk::kLowRows && (r16_exact() & 16) ? dsk::kLowRows : 0;
-  if (eg && R > kDecodeRows && (wide_exact() & 64)) {  // exact wide: the decode GEMV's sums, one read of the weights
+  const int eg = R > kDecodeRows ? ((wide_exact(R) & 16) ? kDecodeRows : 0) : R > dsk::kLowRows && (r16_exact() & 16) ? dsk::kLowRows : 0;
+  if (eg && R > kDecodeRows && (wide_exact(R) & 64)) {  // exact wide: the decode GEMV's sums, one read of the weights
     const dsk::Fp8Seg es{w.e_wkv, w.e_skv, e_kv, kEngramN};
     dsk::gemv_fp8_rows(e_xq, e_xs, R, &es, 1, kEngramK, c8k, st);
   } else if (eg) {  // exact: the decode GEMV in groups
@@ -739,7 +742,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   float* pcs = pck + (size_t)R * kCompPart;
   const dsk::Fp8Seg seg[2] = {{w.wqa, w.sqa, pqa, kQaPart}, {w.wkv, w.skv, pkv, kKvPart}};
   const bool wide = R > kDecodeRows;  // wide64 (docs/wide64.md): the prefill GEMMs
-  const int wx = wide ? wide_exact() : 0;
+  const int wx = wide ? wide_exact(R) : 0;
   const int lx = R > dsk::kLowRows && !wide ? r16_exact() : 0;
   if (lx & 1) {  // exact: the fused kernels of a step of at most 8 rows, in two groups
     for (int r0 = 0; r0 < R; r0 += dsk::kLowRows) {
@@ -810,10 +813,10 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
       dsk::gemv_fp8_norm(qa + (size_t)r0 * kQLora, w.q_norm, kNormEps, std::min<int>(dsk::kLowRows, R - r0), g, idx_src(L) ? 2 : 1,
                          kQLora, c8k, st);
     }
-  } else if ((wx & 65) == 65) {  // exact wide
+  } else if ((wx & 97) == 65) {  // exact wide (bit 32 = skip wq_b on R > 32 where prefill TC GEMM wins)
     dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));
     dsk::gemv_fp8_rows(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, c8k, st);
-  } else if (wx & 1) {
+  } else if ((wx & 33) == 1) {
     dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));
     for (int r0 = 0; r0 < R; r0 += kDecodeRows) {
       const dsk::Fp8Seg g[2] = {{w.wqb, w.sqb, q + (size_t)r0 * kQ, kQ}, {w.ix_wqb, w.ix_sqb, iqpre + (size_t)r0 * kIdxQ, kIdxQ}};
@@ -935,7 +938,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   // ffn_norm + the router's 384 logits in one launch (CTA 0 also quantises the normed input for the
   // experts); the MoE runs the top-6 selection itself
   const bool wide = R > kDecodeRows;
-  const int wx = wide ? wide_exact() : 0;
+  const int wx = wide ? wide_exact(R) : 0;
   const int* osess = oea_solo() ? nullptr : in_d->sess;  // exact: no re-routing of one session's rows
   const int lx = R > dsk::kLowRows && !wide ? r16_exact() : 0;
   // the wide step's shared expert beside the gate and the router (side stream sb), whenever the wide

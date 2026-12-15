@@ -237,7 +237,7 @@ constexpr auto gemv_fp8_kernel() {
 template <bool TILED, int G, int MT>
 __global__ void __launch_bounds__(512, 1) k_gemv_fp8_rg(const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs,
                                                          int M, Segs segs, int K, int wn, int wk) {
-  constexpr int RB = kMaxRows, KUL = MT == 1 ? kU : 2;  // MT tiles of 8 weight rows per warp (the same bits for any MT)
+  constexpr int RB = kMaxRows, KUL = (MT == 2 && G == 4) ? 1 : (MT == 1 ? kU : 2);  // MT tiles of 8 weight rows per warp (0-spill at G=4)
   extern __shared__ float red[];  // [wk][RB][rows_cta]
   const int rows_cta = wn * 8 * MT;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
@@ -289,31 +289,61 @@ __global__ void __launch_bounds__(512, 1) k_gemv_fp8_rg(const uint8_t* __restric
     for (int u = 0; u < KUL; ++u) {
       if (p + u >= p1) break;
       const int kb = 2 * (p + u);
-      uint2 a0[G], a1[G], d0[G], d1[G];
-      uint32_t f0[G], f1[G];
+      if constexpr (G >= 3) {
+        uint32_t sfb0[MT], sfb1[MT], b00[MT], b01[MT], b10[MT], b11[MT];
 #pragma unroll
-      for (int q = 0; q < G; ++q) {
-        const bool v1 = lm >> q & 1u, v2 = lm2 >> q & 1u, sv = odd ? v2 : v1;
-        const uint8_t* ar = xa + (size_t)q * RB * K + kb * 32;
-        a0[q] = a1[q] = d0[q] = d1[q] = make_uint2(0, 0);
-        if (v1) a0[q] = __ldg(reinterpret_cast<const uint2*>(ar)), a1[q] = __ldg(reinterpret_cast<const uint2*>(ar + 32));
-        if (v2)
-          d0[q] = __ldg(reinterpret_cast<const uint2*>(ar + (size_t)8 * K)),
-          d1[q] = __ldg(reinterpret_cast<const uint2*>(ar + (size_t)8 * K + 32));
-        const uint8_t* sr = xsm + (size_t)q * RB * KB + kb;
-        f0[q] = sv ? __ldg(sr) : 127u, f1[q] = sv ? __ldg(sr + 1) : 127u;
-      }
-#pragma unroll
-      for (int i = 0; i < MT; ++i) {
-        const uint32_t sfb0 = __ldg(srow[i] + kb), sfb1 = __ldg(srow[i] + kb + 1);
-        const uint4 w = b[u][i];
-        const uint32_t s0 = lo ? w.z : w.x, s1 = lo ? w.w : w.y;
-        const uint32_t r0 = __shfl_xor_sync(0xffffffffu, s0, 2), r1 = __shfl_xor_sync(0xffffffffu, s1, 2);
-        const uint32_t b00 = lo ? w.x : r0, b01 = lo ? w.y : r1, b10 = lo ? r0 : w.z, b11 = lo ? r1 : w.w;
+        for (int i = 0; i < MT; ++i) {
+          sfb0[i] = __ldg(srow[i] + kb);
+          sfb1[i] = __ldg(srow[i] + kb + 1);
+          const uint4 w = b[u][i];
+          const uint32_t s0 = lo ? w.z : w.x, s1 = lo ? w.w : w.y;
+          const uint32_t r0 = __shfl_xor_sync(0xffffffffu, s0, 2), r1 = __shfl_xor_sync(0xffffffffu, s1, 2);
+          b00[i] = lo ? w.x : r0; b01[i] = lo ? w.y : r1; b10[i] = lo ? r0 : w.z; b11[i] = lo ? r1 : w.w;
+        }
 #pragma unroll
         for (int q = 0; q < G; ++q) {
-          mma_e4m3_e4m3(c[q][i], a0[q].x, d0[q].x, a0[q].y, d0[q].y, b00, b01, f0[q], sfb0);
-          mma_e4m3_e4m3(c[q][i], a1[q].x, d1[q].x, a1[q].y, d1[q].y, b10, b11, f1[q], sfb1);
+          const bool v1 = lm >> q & 1u, v2 = lm2 >> q & 1u, sv = odd ? v2 : v1;
+          const uint8_t* ar = xa + (size_t)q * RB * K + kb * 32;
+          uint2 a0 = make_uint2(0, 0), a1 = a0, d0 = a0, d1 = a0;
+          if (v1) a0 = __ldg(reinterpret_cast<const uint2*>(ar)), a1 = __ldg(reinterpret_cast<const uint2*>(ar + 32));
+          if (v2)
+            d0 = __ldg(reinterpret_cast<const uint2*>(ar + (size_t)8 * K)),
+            d1 = __ldg(reinterpret_cast<const uint2*>(ar + (size_t)8 * K + 32));
+          const uint8_t* sr = xsm + (size_t)q * RB * KB + kb;
+          const uint32_t f0 = sv ? __ldg(sr) : 127u, f1 = sv ? __ldg(sr + 1) : 127u;
+#pragma unroll
+          for (int i = 0; i < MT; ++i) {
+            mma_e4m3_e4m3(c[q][i], a0.x, d0.x, a0.y, d0.y, b00[i], b01[i], f0, sfb0[i]);
+            mma_e4m3_e4m3(c[q][i], a1.x, d1.x, a1.y, d1.y, b10[i], b11[i], f1, sfb1[i]);
+          }
+        }
+      } else {
+        uint2 a0[G], a1[G], d0[G], d1[G];
+        uint32_t f0[G], f1[G];
+#pragma unroll
+        for (int q = 0; q < G; ++q) {
+          const bool v1 = lm >> q & 1u, v2 = lm2 >> q & 1u, sv = odd ? v2 : v1;
+          const uint8_t* ar = xa + (size_t)q * RB * K + kb * 32;
+          a0[q] = a1[q] = d0[q] = d1[q] = make_uint2(0, 0);
+          if (v1) a0[q] = __ldg(reinterpret_cast<const uint2*>(ar)), a1[q] = __ldg(reinterpret_cast<const uint2*>(ar + 32));
+          if (v2)
+            d0[q] = __ldg(reinterpret_cast<const uint2*>(ar + (size_t)8 * K)),
+            d1[q] = __ldg(reinterpret_cast<const uint2*>(ar + (size_t)8 * K + 32));
+          const uint8_t* sr = xsm + (size_t)q * RB * KB + kb;
+          f0[q] = sv ? __ldg(sr) : 127u, f1[q] = sv ? __ldg(sr + 1) : 127u;
+        }
+#pragma unroll
+        for (int i = 0; i < MT; ++i) {
+          const uint32_t sfb0 = __ldg(srow[i] + kb), sfb1 = __ldg(srow[i] + kb + 1);
+          const uint4 w = b[u][i];
+          const uint32_t s0 = lo ? w.z : w.x, s1 = lo ? w.w : w.y;
+          const uint32_t r0 = __shfl_xor_sync(0xffffffffu, s0, 2), r1 = __shfl_xor_sync(0xffffffffu, s1, 2);
+          const uint32_t b00 = lo ? w.x : r0, b01 = lo ? w.y : r1, b10 = lo ? r0 : w.z, b11 = lo ? r1 : w.w;
+#pragma unroll
+          for (int q = 0; q < G; ++q) {
+            mma_e4m3_e4m3(c[q][i], a0[q].x, d0[q].x, a0[q].y, d0[q].y, b00, b01, f0[q], sfb0);
+            mma_e4m3_e4m3(c[q][i], a1[q].x, d1[q].x, a1[q].y, d1[q].y, b10, b11, f1[q], sfb1);
+          }
         }
       }
     }

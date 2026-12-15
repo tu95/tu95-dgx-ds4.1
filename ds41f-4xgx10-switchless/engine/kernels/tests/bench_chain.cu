@@ -780,7 +780,7 @@ void run(const Opts& o) {
       } else {
         for (int r0 = 0; r0 < R; r0 += kG) {
           const int m = std::min(kG, R - r0);
-          mc.down = m == 1 ? 2 : 4;
+          if (v.moe_down < 0) mc.down = m == 1 ? 2 : 4;
           dsk::moe_routed(yq + (size_t)r0 * kD, ys + (size_t)r0 * kD / 32, m, lg + (size_t)r0 * kExperts, bias, kExperts,
                           1.5f, mw, ws, ymoe + (size_t)r0 * kD, mc, st);
         }

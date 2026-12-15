@@ -992,6 +992,50 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
       boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb, 0);
   } else {
     dsk::gemm_woa_p(p.o, M, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, p.oq, p.os, st);
+    static const int wob_dist_max = []() {
+      const char* e = std::getenv("DSGB10_PF_WOB_DIST");
+      return (e && *e) ? std::atoi(e) : 128;
+    }();
+    if (wob_dist_max > 0 && M <= wob_dist_max &&
+        (size_t)4 * Q * kDim <= (size_t)p.cap * kQ &&
+        (size_t)Q * kDim * 2 * kRanks <= ch.cap) {
+      // 0-bit exact distributed wo_b for small M (M<=128): every rank reads ONLY its own 10.5 MB w.wob
+      // slice in parallel (4x DRAM BW vs 42 MB single-rank sum4), exchanges Q*5120*2B bf16 partials,
+      // and sums in exact rank order 0+1+2+3 (identical bit-for-bit to gemm_fp8_sum4_p!).
+      auto run_wob_dist = [&]() {
+        bf16* loc = p.q;
+        bf16* rcv = p.o;
+        const dsk::Fp8Seg my_wob{g.wob + (size_t)rank * wob_stride, g.sob + (size_t)rank * sob_stride, loc, kDim};
+        dsk::gemm_fp8_p(p.oq, p.os, M, &my_wob, 1, kOPart, st);
+        const comm::A2aSeg wseg{loc, (size_t)kDim * 2, rcv, (size_t)kDim * 2, (size_t)kDim * 2};
+        comm::alltoall_rows(ch, &wseg, 1, Q, st, pfopt.a2a_blocks);
+        if (n > 0) {
+          dsk::sum4_bf16_p(rcv, (size_t)Q * kDim, (size_t)n * kDim, p.sub, st);
+          boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb);
+        }
+      };
+      static const bool pf_graph = !std::getenv("DSGB10_PF_GRAPH") || std::atoi(std::getenv("DSGB10_PF_GRAPH")) != 0;
+      const int gslot = (M == 1) ? 0 : (M == kReplay ? 1 : -1);
+      if (pf_graph && gslot >= 0 && img_span.empty()) {
+        if (p.wob_g[gslot][L]) {
+          CUDA_CHECK(cudaGraphLaunch(p.wob_g[gslot][L], st));
+          return;
+        }
+        if (p.wob_seen[gslot][L]) {
+          cudaGraph_t gr = nullptr;
+          CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+          run_wob_dist();
+          CUDA_CHECK(cudaStreamEndCapture(st, &gr));
+          CUDA_CHECK(cudaGraphInstantiate(&p.wob_g[gslot][L], gr, 0));
+          CUDA_CHECK(cudaGraphDestroy(gr));
+          CUDA_CHECK(cudaGraphLaunch(p.wob_g[gslot][L], st));
+          return;
+        }
+        p.wob_seen[gslot][L] = 1;
+      }
+      run_wob_dist();
+      return;
+    }
     cs_after(p, st, 0);
     const comm::A2aSeg oa[2] = {{p.oq, kOPart, p.oqa, kOPart, kOPart},
                                 {p.os, kOPart / 32, p.osa, kOPart / 32, kOPart / 32}};
@@ -1077,6 +1121,34 @@ static void set_l2_persist_window(cudaStream_t s, void* ptr, size_t bytes) {
 void Model::Impl::ffn_p(int L, int M) {
   NVTX_RANGE("ffn L%02d", L);
   Prefill& p = *pf;
+  static const bool pf_graph = !std::getenv("DSGB10_PF_GRAPH") || std::atoi(std::getenv("DSGB10_PF_GRAPH")) != 0;
+  const int gslot = (M == 1) ? 0 : (M == kReplay ? 1 : -1);
+  bool do_capture = false;
+  if (pf_graph && gslot >= 0 && img_span.empty() && !p.yq_h0_inflight) {
+    if (p.ffn_g[gslot][L]) {
+      CUDA_CHECK(cudaGraphLaunch(p.ffn_g[gslot][L], st));
+      return;
+    }
+    if (p.ffn_seen[gslot][L]) {
+      do_capture = true;
+      CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    } else {
+      p.ffn_seen[gslot][L] = 1;
+    }
+  }
+  struct FfnGraphFinish {
+    bool active;
+    cudaStream_t st;
+    cudaGraphExec_t* dst;
+    ~FfnGraphFinish() {
+      if (!active) return;
+      cudaGraph_t gr = nullptr;
+      CUDA_CHECK(cudaStreamEndCapture(st, &gr));
+      CUDA_CHECK(cudaGraphInstantiate(dst, gr, 0));
+      CUDA_CHECK(cudaGraphDestroy(gr));
+      CUDA_CHECK(cudaGraphLaunch(*dst, st));
+    }
+  } ffn_fin{do_capture, st, gslot >= 0 ? &p.ffn_g[gslot][L] : nullptr};
   const LayerW& w = lw[L];
   const int Q = p.rq, r0 = p.r0, n = p.n;
   const PfOptFlags& pfopt_f = pf_opt_flags(rank);
@@ -1282,6 +1354,7 @@ void Model::Impl::ffn_p(int L, int M) {
   dsk::MoePCfg mc;
   mc.phases = sh_ovl ? (1 | 4) : (1 | 2 | 4);
   mc.l2down = (l2_gcols > 0);
+  mc.decode_wide = false;
   dsk::moe_prefill(p.yq, p.ys, M, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws, p.ymoe, st, mc);
   if (l2_gcols > 0) {
     static size_t cur_plimit = 0;
@@ -1473,6 +1546,11 @@ void Model::Impl::ffn_p(int L, int M) {
       p.l2_win_bytes = 0;
       CUDA_CHECK(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0));
     }
+  } else if (fuses && (size_t)Q * kDim * 4 * kRanks <= ch.cap) {
+    // 0-bit exact 1-shot fused down + RS for short prefill & M=128 CED replay (1 RDMA barrier instead of 4!)
+    mc.phases = 8 | 16, mc.col0 = 0, mc.cols = kDim;
+    dsk::moe_prefill(p.yq, p.ys, M, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws, p.ymoe, st, mc);
+    comm::reduce_scatter_rows_f32(ch, p.ymoe, kDim, p.ysum, kDim, Q, kDim, st, pf_rsb()[2]);
   } else {
     for (int c = 0; c < kColGroups; ++c) {
       mc.phases = fuses ? 8 | 16 : 8, mc.col0 = c * kGroupCols, mc.cols = kGroupCols;

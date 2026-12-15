@@ -357,7 +357,7 @@ __device__ __forceinline__ void gemv16_body(const __nv_bfloat16* __restrict__ x,
 }
 
 template <int FMT, int MT, bool CC, bool NORM>
-__global__ void __launch_bounds__(512) k_gemv16(const __nv_bfloat16* __restrict__ x, int M, const uint8_t* __restrict__ W,
+__global__ void __launch_bounds__(512, (MT == 1 && !NORM && !CC && FMT == kWOA) ? 2 : 1) k_gemv16(const __nv_bfloat16* __restrict__ x, int M, const uint8_t* __restrict__ W,
                                                  const uint8_t* __restrict__ S, int N, int K, int group_rows,
                                                  float* __restrict__ yf, __nv_bfloat16* __restrict__ yb,
                                                  uint8_t* __restrict__ q, uint8_t* __restrict__ qs, int wn, int wk,
@@ -378,7 +378,7 @@ __global__ void __launch_bounds__(512, 1) k_gemv16_r16(const __nv_bfloat16* __re
 // stack4 (the certified head): k_gemv16 for the CTAs whose mask byte is set; the others return without reading a weight
 // or writing an output. A CTA that runs is gemv16_body, the kernel's own arithmetic for its rows.
 template <int FMT, int MT, bool NORM>
-__global__ void __launch_bounds__(512) k_gemv16_masked(const uint8_t* __restrict__ mask, const __nv_bfloat16* __restrict__ x,
+__global__ void __launch_bounds__(512, (MT == 1 && !NORM && FMT == kWOA) ? 2 : 1) k_gemv16_masked(const uint8_t* __restrict__ mask, const __nv_bfloat16* __restrict__ x,
                                                         int M, const uint8_t* __restrict__ W,
                                                         const uint8_t* __restrict__ S, int N, int K, int group_rows,
                                                         float* __restrict__ yf, __nv_bfloat16* __restrict__ yb,
@@ -424,7 +424,7 @@ template <int FMT, int MT, int G, bool PRE>
 __global__ void __launch_bounds__(512, 1) k_gemv16_rg(NormIn nin, int M, const uint8_t* __restrict__ W, int N, int K,
                                                        float* __restrict__ yf, int wn, int wk) {
   static_assert(FMT == kBF16 || FMT == kBF16X, "bf16 heads");
-  constexpr int RB = kMaxRows, KU = 4, VPS = 32;
+  constexpr int RB = kMaxRows, KU = (MT == 2) ? 2 : 4, VPS = 32;
   extern __shared__ float red[];  // [wk][RB][rows_cta], at least 256 + RB
   const int rows_cta = wn * 8 * MT;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;

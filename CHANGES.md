@@ -1,10 +1,53 @@
-# Changes in pico-dgx-ds4
+# Changes in tu95-dgx-ds4.1 (fork of pico-dgx-ds4)
 
-Fork of blaesus/dsgx10 by Andy Shu (MIT). Changes by Patrick Moorhead.
-Base: upstream `a92b8f4` (master, 2026-10-18). All changes are in `ds41f-4xgx10-switchless/`.
+Fork of `Picom-code/pico-dgx-ds4` (upstream `blaesus/dsgx10` by Andy Shu, MIT).
+Base: `Picom-code/pico-dgx-ds4` `922dddb` (`v2.0` + `v2.8` `DSGB10_END_EARLY=1`). All changes are in `ds41f-4xgx10-switchless/`.
 
-This file is organised as versions. **v2** (2026-11-19) is this release; **v1** is everything that was public before
-it and follows below unchanged, change by change.
+This file is organised as versions. **v3.0.0** (2026-12-15) is this `tu95-dgx-ds4.1` release; upstream **v2** and **v1** follow below unchanged.
+
+---
+
+# v3.0.0 (2026-12-15) — `tu95-dgx-ds4.1`
+
+One line: 100% lossless Blackwell `sm_121a` Prefill (`14.5k–14.9k tok/s` cold, `974K` at `14.0k`, `5M` tested) & Decode MoE kernels, CUDA 13.5.1 Full-LTO static build, official `DeepSeek-V4.1-Flash-1214` support with `16×1M` slots + `512 GiB` NVMe KV disk pool, Prometheus `/metrics`, Vision 1024 MiB LRU cache, and pure C++20 real-time Web UI (`dsgb10_webui`), all verified end-to-end in one 0-restart session on a 4× DGX Spark switchless 200G ConnectX-7 ring.
+
+## v3.0.0 Headline Benchmarks (4× DGX Spark, switchless 200G ring, `DeepSeek-V4.1-Flash-1214`, `T=0`, 2026-12-15)
+
+Measured in one 0-restart session (`2026-12-15 06:19:59Z – 06:42:08Z`, 373 requests, `9,755,280` prompt tokens, `141,936` completion tokens, `compact_stall` delta `0/0/0/0`, `session store 10.28 GiB/rank` + `128 GiB/rank` NVMe pool, `RANK0..3_ENGRAM_READ_BATCH=8`):
+
+| metric | `blaesus/dsgx10` | `pico-dgx-ds4` v2 (200G switch) | **`tu95-dgx-ds4.1 v3.0.0` (switchless ring)** |
+|---|---:|---:|---:|
+| cold prefill, 43K–482K (`cached=0`, live HTTP) | ~10.0k | 10.8k | **14.5k – 14.9k tok/s** (76K `14,899`, 271K `14,825`, 974K `13,977`) |
+| chat, 1 user, 3-prompt (`tools/bench/bench.py`, 9-run med) | 80 | 84 | **81.5 tok/s** (mean `83.7`, range `78.4–92.8`, `R=1` `18.3–18.6 ms`) |
+| code, 1 user, 3-prompt (`tools/bench/bench.py`, 9-run med) | 140 | 147 | **146.9 tok/s** (mean `149.2`, range `139.8–158.5`) |
+| 8 users, distinct (2-run mean) | — | 345 | **351.3 tok/s** (`352.3 / 350.2`, `43.9 tok/s/user`) |
+| 8 users, copies (2-run mean) | — | — | **380.0 tok/s** (`378.8 / 381.1`) |
+| 16 users, distinct (3-run mean) | — | 413 | **426.1 tok/s** (`429.7 / 418.8 / 429.9`, peak `429.9`) |
+| 16 users, copies (3-run mean) | 177 | 441 | **489.9 tok/s** (`490.1 / 490.8 / 488.7`, peak `490.8`) |
+| file rewrite, 1 user (`copy drafts`, 1K / 4K / 8K) | — | 365–370 / 459–465 / 468 | **443.4 / 497.0 / 505.0 tok/s** |
+| agents (`8 × 109K–436K`, `1.95M` active KV) | ~150 | 260–270 *(80–300K)* | **279.5 tok/s** (`36.5–45.4 tok/s/user`, 100% RAM KV hit) |
+| `ds41f bench.py` prose / code / agentic / json | 77.4 / 115.4 / 102.9 / 153.7 | — | **74.7 / 123.0 / 101.1 / 158.9 tok/s** (TTFT `95–127 ms`) |
+| `ds41f bench.py` agentic 6-turn (14.7K→24.2K) | 1.81 s / 0.39–0.42 s | — | **1.135 s / 0.340–0.373 s** (`90.9–119.5 tok/s`) |
+| `sparkDash 1.8.8` single (prose/code/struct/json) | 95.0 / 151.0 / 185.8 / 150.2 | 102.0 / 164.6 / — / — | **100.0 / 184.0 / 192.5 / 162.6 tok/s** |
+| `sparkDash 1.8.8` catalogs (prose/struct/code) | 78.1 / 122.3 / — | 80.7 / 132.4 / 156.0 | **81.2 / 131.5 / 170.9 tok/s** |
+| vision (`dsgb10-vision` + 1024 MiB LRU) | — | 15/15, enc `100–160ms`, +TTFT `~260ms` | **15/15 PASS**, warm enc **59–66 ms/img** (LRU `0.0 ms`), +TTFT **191 ms**, 10-img **`-71.4%`** |
+| quality (`qeval /75`, c=1, T=0) | 71 / 75 | 71 / 75 | **71 / 75** (`code 24/25, json 6/8, math 13/14, reason 16/16, format 7/7, prose 5/5`) |
+
+## v3.0.0 Engineering Changes
+
+1. **100% Lossless Blackwell `sm_121a` Prefill & Switchless 200G RDMA (Experiments C–G)**:
+   - `M=16384` chunking, `kMaxSnaps=16`, `DSGB10_PF_LEAN_MEM=1` (reclaims `1.14 GiB/rank`), pre-AllGather FP8 quantization & compression (`AG_QQ/AG_KVQ/AG_COMP`), asymmetric dual-QP ConnectX-7 ring RDMA (`RQP=2, NSLICE_AX=16, NSLICE_RS=4, RSLACK=1, kSlots=4`).
+   - `attn_p_v34`, DeepSelect fused geometric-wave sparse indexer (`prefill_index V2`, unlocks >1M up to 8.39M, 5M tested), Persisting L2 atomic FP32 MoE down (`k_moe_down_l2_v2`) + BF16 ReduceScatter (`PACK_V2=7`, `L2_DIRECT_RS=3`), `k_moe_up_v3`, dual-stream Attn/FFN comm overlap (`DSGB10_PF_OVL=3`), and 5M context memory optimizations (`rope_plain` sharing, dynamic `idx_batch`, 64-bit `ckv` offsets).
+2. **CUDA 13.5.1 Full-LTO + Short-Prefill CUDA Graphs + 5 Lossless Decode MoE Kernels (Experiment H)**:
+   - `CMakeLists.txt`: `-DDSGB10_LTO=FULL` (device `-dlto` + host `-O3 -mcpu=native -flto=auto` + static cudart) and `HOST` mode; `service.sh` forwards `LD_LIBRARY_PATH` to remote workers; new portable launcher `engine/server/serve-tp4-ring-cu135.sh`.
+   - Short-prefill CUDA Graphs (`DSGB10_PF_GRAPH`), 4-rank distributed `wo_b` (`DSGB10_PF_WOB_DIST`), `sparse_attn` `__launch_bounds__(128, 1)` fix, wide dense GEMV RG (`DSGB10_WIDE_DENSE_RG`), `dspark` RG (`DSGB10_DRAFT1_RG`), MoE SM reserve (`DSGB10_MOE_RSV_SM`).
+   - 5 lossless Decode MoE kernels (`engine/kernels/{dsk.h,moe.cu,prefill.cu}`, `engine/model/prefill.cu`) with kill-switches (`DSGB10_MOE_UP_OPT`, `DSGB10_MOE_DN_OPT`, `DSGB10_MOE_UP16_OPT`, `DSGB10_FUSED_MOE_OPT`, `DSGB10_WIDE_OPT`): `k_moe_up_v2<1,4,4>`, `k_moe_down_v2<4,1>`, `k_moe_down_v2_54<8,4>`, `k_moe_up_r16<2,4,2,true,true>`, `k_moe_fused_r16<true,true,true>`, and Decode-only `k_moe_up_wide16_512` / `k_moe_down_wide16_sA` / `*_p_big` (`cfg.decode_wide=true`, keeping all Prefill paths strictly 0-bit `WK=1`).
+3. **Pure C++20 Real-Time Web UI & Observability**:
+   - `dsgb10_webui` (`engine/webui/` + `web/`, MIT): standalone ~4 MiB RAM sidecar with live telemetry, GPU/memory/RDMA status, built-in multi-concurrency benchmark UI, and 4-language i18n (`zh/en/es/ru`).
+   - `dsfront` native Prometheus `/metrics` endpoint (`tensorfold:*` counters/gauges/summaries).
+   - `vision_encoder.py` 1024 MiB SHA-256 LRU embedding cache (`59–66 ms` warm encode -> `0.0 ms` cache hit).
+4. **System & Production Tuning**:
+   - Official `DeepSeek-V4.1-Flash-1214` verified; `--disk-gib 128` (`512 GiB` cluster KV disk pool) with `16×1M` slots; `RANK0..3_ENGRAM_READ_BATCH=8` for Samsung PM9C1a NVMe SSDs.
 
 ---
 

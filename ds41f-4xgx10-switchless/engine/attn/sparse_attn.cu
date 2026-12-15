@@ -73,7 +73,7 @@ __device__ __forceinline__ uint32_t finish_pair(float x0, float x1, int d, const
 // grid (splits, rows), 4 warps. Block b of a row: b < nwin are window positions wlo + 64b + i (up to whi),
 // the rest compressed entries topk[r][64(b-nwin) + i]. Warp w scores keys 16w..16w+15 and owns output dims
 // 128w..128w+127.
-__global__ void __launch_bounds__(128) attn_kernel(AttnArgs a) {
+__global__ void __launch_bounds__(128, 1) attn_kernel(AttnArgs a) {
   extern __shared__ __align__(16) uint8_t smem_raw[];
   __shared__ float e2m1_lut[16];  // e2m1_to_f by table: the compressed blocks' decode is ALU-bound otherwise
   pdl_trigger();

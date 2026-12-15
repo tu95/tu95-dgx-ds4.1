@@ -1359,6 +1359,177 @@ static void bench_mscale() {
 // rows. On the real rank-0 head slice, since the coding's size depends on the values: HEAD_W (default
 // ~/dsgb10-data/kerneltests/head_w.npy). A replay is 4 calls (cold weights: the head is 10x L2 + SLC); the
 // variants interleave, H4_ROUNDS replays each (30); us a call.
+
+static void bench_widecheck() {
+  const char* file = getenv("MS_FILE") ? getenv("MS_FILE") : "/data/dsgb10/weights/rank0.dsw";
+  const int E = 384, NE = 96, kD = 5120, kI = 576;
+  const size_t w13 = (size_t)kI * kD / 2, s13 = (size_t)kI * kD / 32, w2 = (size_t)kD * kI / 2, s2 = (size_t)kD * kI / 32;
+  dsk::MoeWeights mw{};
+  const bool wcs = getenv("WC_SIGNED") && atoi(getenv("WC_SIGNED"));
+  auto dfill = [&](size_t n, uint32_t seed) -> uint8_t* {
+    if (!wcs) return dev_fill(n, seed);
+    uint8_t* ptr = dev_fill(n, seed, 0, 254); // includes sign bit (0..253, avoids 0xFE/0xFF NaN; wait 0x7F is NaN too)
+    // fix 0x7F -> 0x7E on host for exact clean signed e4m3/e2m1
+    std::vector<uint8_t> tmp(n);
+    CUDA_CHECK(cudaMemcpy(tmp.data(), ptr, n, cudaMemcpyDeviceToHost));
+    for (size_t i = 0; i < n; ++i) if ((tmp[i] & 0x7F) == 0x7F) tmp[i] ^= 1;
+    CUDA_CHECK(cudaMemcpy(ptr, tmp.data(), n, cudaMemcpyHostToDevice));
+    return ptr;
+  };
+  mw.w1 = dfill(E * w13, 1), mw.w3 = dfill(E * w13, 3), mw.w2 = dfill(E * w2, 5);
+  uint8_t *ds1, *ds3, *ds2;
+  uint32_t *dc1, *dc3, *dc2;
+  const size_t nc13 = dsk::scale_code_words(E, kI, kD / 32), nc2 = dsk::scale_code_words(E, kD, kI / 32);
+  CUDA_CHECK(cudaMalloc(&ds1, E * s13)); CUDA_CHECK(cudaMalloc(&ds3, E * s13)); CUDA_CHECK(cudaMalloc(&ds2, E * s2));
+  CUDA_CHECK(cudaMalloc(&dc1, nc13 * 4)); CUDA_CHECK(cudaMalloc(&dc3, nc13 * 4)); CUDA_CHECK(cudaMalloc(&dc2, nc2 * 4));
+  mw.s1 = ds1; mw.s3 = ds3; mw.s2 = ds2;
+  mw.sh_w1 = dev_fill((size_t)kI * kD, 10); mw.sh_s1 = dev_fill(kI / 32 * (kD / 32), 20, 118, 8);
+  mw.sh_w3 = dev_fill((size_t)kI * kD, 30); mw.sh_s3 = dev_fill(kI / 32 * (kD / 32), 40, 118, 8);
+  mw.sh_w2 = dev_fill((size_t)kD * kI, 50); mw.sh_s2 = dev_fill(kD / 32 * (kI / 32), 60, 118, 8);
+  uint8_t* xq = dfill(64 * kD, 7);
+  uint8_t* xs = dev_fill(64 * kD / 32, 8, 118, 8);
+  int* idx; float *wts, *y0, *y1;
+  CUDA_CHECK(cudaMalloc(&idx, 64 * 6 * 4));
+  CUDA_CHECK(cudaMalloc(&wts, 64 * 6 * 4));
+  CUDA_CHECK(cudaMalloc(&y0, 64 * kD * 4));
+  CUDA_CHECK(cudaMalloc(&y1, 64 * kD * 4));
+  uint8_t* pws; CUDA_CHECK(cudaMalloc(&pws, dsk::moe_prefill_workspace_bytes(64, E)));
+  std::vector<float> hw(64 * 6);
+  for (size_t i = 0; i < hw.size(); ++i) hw[i] = 0.1f + 0.05f * (i % 7);
+  CUDA_CHECK(cudaMemcpy(wts, hw.data(), hw.size() * 4, cudaMemcpyHostToDevice));
+  cudaStream_t st; CUDA_CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+
+  for (int layer : {20, 39, -1}) {
+    std::vector<uint8_t> h1(E * s13, 120), h3(E * s13, 120), h2(E * s2, 120);
+    if (layer >= 0) {
+      std::vector<uint8_t> t1, t3, t2;
+      read_expert_scales(file, layer, NE, t1, t3, t2);
+      for (int e = 0; e < E; ++e) {
+        memcpy(h1.data() + e * s13, t1.data() + (e % NE) * s13, s13);
+        memcpy(h3.data() + e * s13, t3.data() + (e % NE) * s13, s13);
+        memcpy(h2.data() + e * s2,  t2.data() + (e % NE) * s2,  s2);
+      }
+    } else {
+      uint64_t sd = 999;
+      auto rn = [&]() { sd = sd * 6364136223846793005ull + 1442695040888963407ull; return (uint32_t)(sd >> 33); };
+      for (auto* v : {&h1, &h3, &h2})
+        for (size_t g = 0; g < v->size(); g += 32) {
+          bool raw = rn() & 1;
+          for (int j = 0; j < 32; ++j) (*v)[g + j] = raw ? (uint8_t)(116 + (rn() % 12)) : (uint8_t)(120 + (rn() & 1));
+        }
+    }
+    CUDA_CHECK(cudaMemcpy(ds1, h1.data(), h1.size(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(ds3, h3.data(), h3.size(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(ds2, h2.data(), h2.size(), cudaMemcpyHostToDevice));
+    int b1, b3, b2;
+    dsk::scale_code(ds1, E, kI, kD / 32, dc1, &b1, st);
+    dsk::scale_code(ds3, E, kI, kD / 32, dc3, &b3, st);
+    dsk::scale_code(ds2, E, kD, kI / 32, dc2, &b2, st);
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    dsk::MoeWeights mwc = mw;
+    mwc.c1 = {dc1, (uint32_t)b1 * 0x01010101u};
+    mwc.c3 = {dc3, (uint32_t)b3 * 0x01010101u};
+    mwc.c2 = {dc2, (uint32_t)b2 * 0x01010101u};
+
+    struct Case { const char* name; int R; bool copies; };
+    Case cases[] = {
+      {"R=22 mix16_17_22", 22, true},
+      {"R=30 mix16_17_30", 30, true},
+      {"R=22 all_same",    22, false},  // overridden below
+      {"R=30 all_same",    30, false},  // overridden below
+      {"R=16 all_small",   16, false},
+      {"R=39 prose_like",  39, false},
+      {"R=64 copies_mix",  64, true},
+    };
+    for (auto& cs : cases) {
+      std::vector<int> hi(cs.R * 6);
+      uint64_t sd = 12345 + cs.R + (cs.copies ? 777 : 0);
+      auto rn = [&]() { sd = sd * 6364136223846793005ull + 1442695040888963407ull; return (uint32_t)(sd >> 33); };
+      for (int r = 0; r < cs.R; ++r) {
+        int got[6], n = 0;
+        if (strstr(cs.name, "all_same")) {
+          for (int j = 0; j < 6; ++j) got[j] = j;
+          n = 6;
+        } else if (cs.copies) {
+          if (r < cs.R) { got[n++] = 0; }        // rows = R (>16: 22/30/64)
+          if (r < 17)   { got[n++] = 1; }        // rows = 17 (>16 boundary)
+          if (r < 16)   { got[n++] = 2; }        // rows = 16 (<=16 boundary)
+          if (r < 9)    { got[n++] = 3; }        // rows = 9  (<=16)
+        }
+        while (n < 6) {
+          int e = rn() % E; bool dup = false;
+          for (int j = 0; j < n; ++j) dup |= got[j] == e;
+          if (!dup) got[n++] = e;
+        }
+        std::sort(got, got + 6);
+        for (int j = 0; j < 6; ++j) hi[r * 6 + j] = got[j];
+      }
+      CUDA_CHECK(cudaMemcpy(idx, hi.data(), hi.size() * 4, cudaMemcpyHostToDevice));
+      dsk::moe_prefill(xq, xs, cs.R, idx, wts, E, mw, pws, y0, st);
+      dsk::moe_prefill(xq, xs, cs.R, idx, wts, E, mwc, pws, y1, st);
+      std::vector<float> a0(cs.R * kD), a1(cs.R * kD);
+      CUDA_CHECK(cudaMemcpyAsync(a0.data(), y0, a0.size() * 4, cudaMemcpyDeviceToHost, st));
+      CUDA_CHECK(cudaMemcpyAsync(a1.data(), y1, a1.size() * 4, cudaMemcpyDeviceToHost, st));
+      CUDA_CHECK(cudaStreamSynchronize(st));
+      double max_abs = 0, max_rel = 0;
+      size_t ndiff = 0;
+      uint64_t h_raw = 14695981039346656037ull, h_cod = 14695981039346656037ull;
+      for (size_t i = 0; i < a0.size(); ++i) {
+        uint32_t u0, u1;
+        memcpy(&u0, &a0[i], 4); memcpy(&u1, &a1[i], 4);
+        h_raw = (h_raw ^ u0) * 1099511628211ull;
+        h_cod = (h_cod ^ u1) * 1099511628211ull;
+        if (u0 != u1) {
+          ++ndiff;
+          double d = fabs((double)a0[i] - (double)a1[i]);
+          if (d > max_abs) max_abs = d;
+          double rel = d / (fabs((double)a0[i]) + 1e-6);
+          if (rel > max_rel) max_rel = rel;
+        }
+      }
+      if (const char* df = getenv("WC_DUMP")) {
+        FILE* f = fopen(df, "ab");
+        if (f) { fwrite(a1.data(), 4, a1.size(), f); fclose(f); }
+      }
+      printf("widecheck layer=%2d %-15s: raw_vs_cod_diff=%zu/%zu max_abs=%.3e hash_raw=%016llx hash_cod=%016llx\n",
+             layer, cs.name, ndiff, a0.size(), max_abs, (unsigned long long)h_raw, (unsigned long long)h_cod);
+    }
+      if (wcs && layer == 20) {
+      // Compare moe_prefill (WIDE_OPT=1, WK=4) vs decode dsk::moe (k_moe_up_r16, WK=4) with zero shared expert on R=16!
+      dsk::MoeWeights mwz = mwc;
+      CUDA_CHECK(cudaMemset(const_cast<uint8_t*>(mwz.sh_w1), 0, (size_t)kI * kD));
+      CUDA_CHECK(cudaMemset(const_cast<uint8_t*>(mwz.sh_w3), 0, (size_t)kI * kD));
+      CUDA_CHECK(cudaMemset(const_cast<uint8_t*>(mwz.sh_w2), 0, (size_t)kD * kI));
+      std::vector<int> hi16(16 * 6);
+      uint64_t sd = 54321;
+      auto rn = [&]() { sd = sd * 6364136223846793005ull + 1442695040888963407ull; return (uint32_t)(sd >> 33); };
+      for (int r = 0; r < 16; ++r) {
+        int got[6], n = 0;
+        while (n < 6) { int e = rn() % E; bool d = false; for (int j = 0; j < n; ++j) d |= got[j] == e; if (!d) got[n++] = e; }
+        std::sort(got, got + 6);
+        for (int j = 0; j < 6; ++j) hi16[r * 6 + j] = got[j];
+      }
+      CUDA_CHECK(cudaMemcpy(idx, hi16.data(), hi16.size() * 4, cudaMemcpyHostToDevice));
+      uint8_t* dws; CUDA_CHECK(cudaMalloc(&dws, dsk::moe_workspace_bytes()));
+      CUDA_CHECK(cudaMemset(dws, 0, dsk::moe_workspace_bytes()));
+      dsk::moe_prefill(xq, xs, 16, idx, wts, E, mwz, pws, y0, st);
+      dsk::MoeCfg mc{}; mc.up = 0; mc.down = 2;
+      dsk::moe(xq, xs, 16, idx, wts, mwz, dws, y1, mc, st);
+      std::vector<float> a0(16 * kD), a1(16 * kD);
+      CUDA_CHECK(cudaMemcpyAsync(a0.data(), y0, a0.size() * 4, cudaMemcpyDeviceToHost, st));
+      CUDA_CHECK(cudaMemcpyAsync(a1.data(), y1, a1.size() * 4, cudaMemcpyDeviceToHost, st));
+      CUDA_CHECK(cudaStreamSynchronize(st));
+      size_t nd = 0; double ma = 0;
+      for (size_t i = 0; i < a0.size(); ++i) {
+        uint32_t u0, u1; memcpy(&u0, &a0[i], 4); memcpy(&u1, &a1[i], 4);
+        if (u0 != u1) { ++nd; double d = fabs((double)a0[i] - (double)a1[i]); if (d > ma) ma = d; }
+      }
+      printf("widecheck R=16 vs decode WK=4 (WIDE_OPT): diff=%zu/%zu max_abs=%.3e\n", nd, a0.size(), ma);
+      CUDA_CHECK(cudaFree(dws));
+    }
+}
+}
+
 static void bench_head4() {
   const char* hw = getenv("HEAD_W");
   const Npy w = npy_load(hw ? hw : std::string(getenv("HOME")) + "/dsgb10-data/kerneltests/head_w.npy");
@@ -1499,7 +1670,8 @@ int main(int argc, char** argv) {
   if (filter == "psmall") small_gemms::run(true);  // the dense GEMMs' small-M tiles, cold L2
   if (filter == "moereal") bench_moe_real();  // PF_ROUTES=<prefix> or PF_TURNS, PF_M, PF_SCALES, PF_CODE, PF_CGRP, ...
   if (filter == "moewide") bench_moe_wide();  // MW_R, MW_ROUNDS
-  if (filter == "mscale") bench_mscale();     // MS_FILE, MS_LAYERS, MS_ROUNDS
+  if (filter == "mscale") bench_mscale();
+  if (filter == "widecheck") bench_widecheck();     // MS_FILE, MS_LAYERS, MS_ROUNDS
   if (filter == "headsz")  // bandwidth vs matrix size
     for (int n : {1024, 4096, 8192, 16384, 32320}) bench_w16("head", n, 5120, false, false);
   if (filter == "head4") bench_head4();  // HEAD_W, H4_ROUNDS
