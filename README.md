@@ -8,21 +8,42 @@
   <img src="https://img.shields.io/badge/cold%20prefill-14.9k%2B%20tok%2Fs%20(lossless)-00c853?style=flat-square&labelColor=000000">
   <img src="https://img.shields.io/badge/16u%20distinct%20%2F%20copies-426%20%2F%20490%20tok%2Fs-00c853?style=flat-square&labelColor=000000">
   <img src="https://img.shields.io/badge/context-16x1M%20%2B%20512%20GiB%20KV%20(5M%20tested)-bbbbbb?style=flat-square&labelColor=000000">
-  <img src="https://img.shields.io/badge/release-v3.0.0-2962ff?style=flat-square&labelColor=000000">
+  <img src="https://img.shields.io/badge/release-v3.1.0-2962ff?style=flat-square&labelColor=000000">
   <img src="https://img.shields.io/badge/license-MIT-bbbbbb?style=flat-square&labelColor=000000">
 </p>
 
+<p align="center">
+  <a href="DEPLOY_AGENT.md"><b>Agent 自动部署文档 (DEPLOY_AGENT.md)</b></a> ·
+  <a href="CHANGES.md">更新日志 (CHANGES.md)</a> ·
+  <a href="https://github.com/tu95/tu95-dgx-ds4.1/releases">Releases</a>
+</p>
+
 ```
-  ⚡ tu95-dgx-ds4.1 (v3.0.0) — fork of Picom-code/pico-dgx-ds4 (blaesus/dsgx10)
+  ⚡ tu95-dgx-ds4.1 (v3.1.0) — fork of Picom-code/pico-dgx-ds4 (blaesus/dsgx10)
      100% lossless sm_121a Prefill & Decode MoE kernels · CUDA 13.5.1 Full-LTO · Switchless 200G RDMA
+     Native --encoding 1214 · Host-only dsw_patch (<1s overlay) · Per-rank NIC overrides · --engram-prefault
      Cold prefill 14.9k tok/s (974K 14.0k) · 8u/16u distinct 351 / 426 tok/s · 16u copies 490 tok/s
      File rewrite 505 tok/s · Agents (8x109-436K) 280 tok/s · 16x1M + 512 GiB KV · Pure C++20 Web UI · qeval 71/75
 ```
 
 > [!NOTE]
-> 本仓库 [`tu95/tu95-dgx-ds4.1`](https://github.com/tu95/tu95-dgx-ds4.1) fork 自 [`Picom-code/pico-dgx-ds4`](https://github.com/Picom-code/pico-dgx-ds4)（上游为 [`blaesus/dsgx10`](https://github.com/blaesus/dsgx10)），沿用 MIT 开源协议。**`v3.0.0`** 在全套无损 Blackwell `sm_121a` Prefill 与无交换机 200G ConnectX-7 环网优化基础上，进一步合入：**CUDA 13.5.1 Full-LTO 静态编链与短 Prefill CUDA Graph**、**5 项无损 MoE Decode 算子重构（`k_moe_up_v2` / `k_moe_down_v2` / `k_moe_down_v2_54` / `k_moe_up_r16` / `k_moe_fused_r16` / Decode-only `wide16`）**、**`DeepSeek-V4.1-Flash-1214` 官方权重支持**、**`512 GiB` 集群 NVMe KV 盘池（`--disk-gib 128`）+ `ENGRAM_READ_BATCH=8`**、**纯 C++20 实时监控与测速 Web UI（`dsgb10_webui`）**、**Prometheus `/metrics`** 与 **Vision 1024 MiB LRU 缓存**。
+> 本仓库 [`tu95/tu95-dgx-ds4.1`](https://github.com/tu95/tu95-dgx-ds4.1) fork 自 [`Picom-code/pico-dgx-ds4`](https://github.com/Picom-code/pico-dgx-ds4)（上游为 [`blaesus/dsgx10`](https://github.com/blaesus/dsgx10)），沿用 MIT 开源协议。
+> **`v3.1.0`** 在完整保留 `v3.0.0` 全部 **100% 严格无损 Blackwell `sm_121a` Prefill 与 Decode MoE 算子**（零 CUDA 热点核改动、零精度/速度回退）的基础上，新增：
+> 1. **原生 `--encoding 1214`（`Encoding::V41_1214`）**：精确对齐官方 `DeepSeek-V4.1-Flash-1214` `tokenize_prompt()` 控制符边界，杜绝用户文本/工具结果中的特殊标记注入（如字面 `<｜end▁of▁sentence｜>`），默认 `--max-tokens 262144` 避免长思考静默截断；
+> 2. **纯主机端 `<1s` 权重补丁工具 `dsw_patch` + `model.safetensors.index.json` 叠层加载**：无需重转 476 GiB 完整权重，0 显存占用、`FICLONE`/`O_DIRECT` 零页缓存污染 + 完整 CRC32C 校验，秒级合入 `DERISKED` / LoRA 等 `.safetensors` 叠层补丁；
+> 3. **每节点独立网卡覆写（`RANK<r>_NEXT_DEV0/1` / `PREV_DEV0/1`）**：兼容非对称 `f0/f1` 接线的 200G ConnectX-7 无交换机环网；
+> 4. **长稳内存护栏（`--engram-prefault` + 紧内存 `0 GiB session store` 自动防退化保护）**：可选启动期提交 4 GiB Engram 热缓存平抑 `MemAvailable` 漂移，紧内存集群自动下调余量保底并输出诊断告警；
+> 5. **开箱即用独立预编译运行包 + [`DEPLOY_AGENT.md`](DEPLOY_AGENT.md)**：预编译包内置完整工具链（含 `dsw_patch` / `dsw_convert` / `dsw_verify` / `engram_pack` / `ring_test` / `dsgb10_webui`）与自适应启动脚本，支持 Coding Agent 一句话全自动部署。
 
-## ✧ 实测基准（tu95-dgx-ds4.1 `v3.0.0`，2026-12-15 现网全量复测）
+## ✧ 快速上手：一句话交给 Coding Agent 自动部署
+
+在 4× NVIDIA DGX Spark（Rank 0 主节点）上，直接复制下面这一句话发给 **Claude Code / Codex / OpenClaw / Cursor**，Agent 会严格按 [`DEPLOY_AGENT.md`](DEPLOY_AGENT.md) 自动完成预编译运行包校验、CUDA 13.5 兼容层配置、200G 环网验收、权重下载/转换、四节点页缓存清理、服务拉起与端到端验收：
+
+```text
+请阅读并严格按照 https://raw.githubusercontent.com/tu95/tu95-dgx-ds4.1/main/DEPLOY_AGENT.md 的步骤，在这套 4× NVIDIA DGX Spark（200G ConnectX-7 环形直连）集群上自动部署并验收 tu95-dgx-ds4.1 v3.1.0：拉取预编译 CUDA 13.5 Full-LTO 离线运行包并校验 SHA-256（580 驱动自动配 user-space cuda-compat-13-5，免升级系统驱动与免编译），按本机网络环境自动配置 fleet.conf 与 200G 环网验收，拉取/复用 DeepSeek-V4.1-Flash-1214 权重（国内优先走魔搭社区 ModelScope 免代理直连；如需补丁叠层可用内置 dsw_patch 1 秒无损合入），四节点清页缓存后以 --encoding 1214 + 16×1M 全大槽位 + 512 GiB NVMe KV 池启动 :8888 OpenAI API、:18950 视觉侧车与 :5599 纯 C++20 实时 Web UI，最后跑通 /v1/models、流式推理、1214 控制符防注入校验并汇报完整访问地址与实测状态。
+```
+
+## ✧ 实测基准（tu95-dgx-ds4.1 `v3.0.0` / `v3.1.0`，CUDA 算子逐位一致）
 
 测试环境与封存快照（同一会话 `2026-12-15 06:19:59Z – 06:42:08Z`，**0 restarts**，共 `373` 次请求 / `9,755,280` prompt tokens / `141,936` completion tokens，`compact_stall` 四节点增量 `0/0/0/0`，满载 GPU 温度 `51–52°C`）：
 - **硬件**：**4× NVIDIA DGX Spark (GB10 `sm_121a`, 128 GB 统一内存)**，**无交换机 200G ConnectX-7 环形直连（TP=4）**，Samsung PM9C1a NVMe SSD（`RANK0..3_ENGRAM_READ_BATCH=8`）
@@ -244,20 +265,20 @@ This is the exact build behind the numbers above (the engine source in this repo
                       python3 tools/bench/bench.py http://127.0.0.1:PORT/v1/chat/completions distinct 16
 ```
 
-### 编译与推荐启动参数：`tu95-dgx-ds4.1 v3.0.0`（CUDA 13.5.1 Full-LTO + 无交换机 200G 环网 + 纯 C++20 Web UI）
+### 编译与推荐启动参数：`tu95-dgx-ds4.1 v3.1.0`（CUDA 13.5.1 Full-LTO + 无交换机 200G 环网 + 纯 C++20 Web UI）
 
 **从源码编译（推荐使用 CUDA 13.5.1 + `DSGB10_LTO=FULL` 静态全链 LTO；驱动 580 系列需安装 `cuda-compat-13-5` 并配置 `LD_LIBRARY_PATH`）**：
 
 ```bash
 cd ds41f-4xgx10-switchless
 cmake -S engine -B engine/build -DDSGB10_LTO=FULL -DCMAKE_CUDA_COMPILER=/path/to/cuda135/bin/nvcc
-cmake --build engine/build -j8 --target dsgb10_rank dsgb10_webui
+cmake --build engine/build -j4 --target dsgb10_rank dsgb10_webui dsw_patch dsw_convert dsw_verify engram_pack ring_test
 (cd frontend && cargo build --release -j8)
 ```
 
-**生产一键启动脚本**：仓库内置 `ds41f-4xgx10-switchless/engine/server/serve-tp4-ring-cu135.sh`（同时兼容 `DeepSeek-V4.1-Flash-1214` 与 `1017`；`fleet.conf` 建议为四台 PM9C1a NVMe 节点添加 `RANK0..3_ENGRAM_READ_BATCH=8`）。
+**生产一键启动脚本**：仓库与预编译 Release 压缩包均内置自适应脚本 `serve-tp4-ring-cu135.sh`（默认 `--encoding 1214` + `--max-tokens 262144`，可选 `ENGRAM_PREFAULT=1` 提交 Engram 缓存；`fleet.conf` 建议为四台 PM9C1a NVMe 节点添加 `RANK0..3_ENGRAM_READ_BATCH=8`，非对称 `f0/f1` 接线可按需配置 `RANK<r>_NEXT_DEV0/1` / `PREV_DEV0/1`）。
 
-以下为 2026-12-15 `v3.0.0` 实测通过的 4× DGX Spark 无交换机环网配置（`16×1M` 全大槽位 + `128 GiB/卡 = 512 GiB` NVMe KV 池 + CUDA 13.5.1 Full-LTO + 全套无损 Prefill 与 Decode MoE 优化 + `LEAN_MEM`；若需严格无损多用户可设 `ENABLE_OEA=0` 去掉 `DSGB10_OEA=4,16,9`）：
+以下为 `v3.0.0` / `v3.1.0` 实测通过的 4× DGX Spark 无交换机环网配置（`16×1M` 全大槽位 + `128 GiB/卡 = 512 GiB` NVMe KV 池 + CUDA 13.5.1 Full-LTO + 全套无损 Prefill 与 Decode MoE 优化 + `LEAN_MEM`；若需严格无损多用户可设 `ENABLE_OEA=0` 去掉 `DSGB10_OEA=4,16,9`）：
 
 ```bash
 export DSGB10_KEEP_GIB=12

@@ -15,9 +15,10 @@ fn usage() -> ! {
       --model-name NAME         deepseek-v4.1-flash-uncensored
       --max-tokens N            default and cap for max_tokens: 32768
       --effort N                reasoning effort budget when a request names none: 75
-      --encoding E              the chat encoding: v4.1 (DeepSeek-V4.1-Flash's encoding.py, the default)
-                                or 1017 (DeepSeek-V4.1-Flash-1017's: tool namespaces, the reasoning
-                                kept across a turn's tool calls)
+      --encoding E              the chat encoding: v4.1 (DeepSeek-V4.1-Flash's encoding.py, the default),
+                                1017 (DeepSeek-V4.1-Flash-1017's: tool namespaces, reasoning kept across
+                                a turn's tool calls), or 1214 (DeepSeek-V4.1-Flash-1214's: 1017 plus
+                                tokenize_prompt control-token boundaries preventing special-token injection)
       --thinking                thinking on when a request does not say (default off)
       --no-thinking             thinking off when a request does not say (the default; the later
                                 of --thinking and --no-thinking wins); requests can override it

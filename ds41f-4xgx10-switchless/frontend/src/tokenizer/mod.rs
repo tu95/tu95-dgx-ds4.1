@@ -336,6 +336,105 @@ impl Tokenizer {
         self.added_raw.split(text, &mut plain, &mut |id| out_cell.borrow_mut().push(id));
     }
 
+    /// Encode `text` as ordinary BPE text without recognizing any added/special tokens.
+    /// Equivalent to 1214 `encoding.py`'s `_literal_tokenizer` (added_tokens = []).
+    pub fn encode_plain(&self, text: &str) -> Vec<u32> {
+        let mut cache = Cache::default();
+        let mut out = Vec::with_capacity(text.len() / 3 + 16);
+        self.encode_plain_with(text, &mut cache, &mut out);
+        out
+    }
+
+    /// Encode plain text (no added tokens) with a caller-owned cache, appending to `out`.
+    pub fn encode_plain_with(&self, text: &str, cache: &mut Cache, out: &mut Vec<u32>) {
+        pretokenize(text, &mut |piece| self.bpe_piece(piece.as_bytes(), cache, out));
+    }
+
+    /// Encode an `EncodedPrompt`. For `V41`/`V41_1017` (`special_spans == None`), tokenizes flat
+    /// `text` with all added tokens. For `V41_1214` (`special_spans == Some(spans)`), preserves
+    /// only template-marked control spans as special IDs and encodes everything else as plain BPE.
+    pub fn encode_prompt(&self, prompt: &crate::encoding::EncodedPrompt, threads: usize) -> Vec<u32> {
+        let Some(spans) = &prompt.special_spans else {
+            return self.encode_parallel(&prompt.text, threads);
+        };
+        const CHUNK: usize = 1 << 16;
+        let mut out = Vec::with_capacity(prompt.text.len() / 3 + 16);
+        let mut cache = Cache::default();
+        let mut cursor = 0usize;
+        for &(start, end) in spans {
+            if start > cursor {
+                let slice = &prompt.text[cursor..start];
+                if slice.len() >= 2 * CHUNK && threads > 1 {
+                    out.extend(self.encode_plain_parallel(slice, threads));
+                } else {
+                    self.encode_plain_with(slice, &mut cache, &mut out);
+                }
+            }
+            let tok = &prompt.text[start..end];
+            if let Some(id) = self.token_id(tok) {
+                out.push(id);
+            } else {
+                self.encode_plain_with(tok, &mut cache, &mut out);
+            }
+            cursor = end;
+        }
+        if cursor < prompt.text.len() {
+            let slice = &prompt.text[cursor..];
+            if slice.len() >= 2 * CHUNK && threads > 1 {
+                out.extend(self.encode_plain_parallel(slice, threads));
+            } else {
+                self.encode_plain_with(slice, &mut cache, &mut out);
+            }
+        }
+        out
+    }
+
+    /// Encode a long plain-text slice (no added tokens) on several threads.
+    pub fn encode_plain_parallel(&self, text: &str, threads: usize) -> Vec<u32> {
+        const CHUNK: usize = 1 << 16;
+        if text.len() < 2 * CHUNK || threads <= 1 {
+            return self.encode_plain(text);
+        }
+        let target = (text.len() / threads).max(CHUNK);
+        let b = text.as_bytes();
+        let mut cuts = vec![0usize];
+        let mut pos = target;
+        while pos < b.len() {
+            let mut i = pos;
+            let mut found = None;
+            while i + 1 < b.len() {
+                if b[i] == b'\n' {
+                    let nb = b[i + 1];
+                    let ws = matches!(nb, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C) || nb >= 0x80;
+                    if !ws {
+                        found = Some(i + 1);
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            match found {
+                Some(c) => {
+                    cuts.push(c);
+                    pos = c + target;
+                }
+                None => break,
+            }
+        }
+        cuts.push(b.len());
+        let mut parts: Vec<Vec<u32>> = vec![Vec::new(); cuts.len() - 1];
+        std::thread::scope(|sc| {
+            for (k, part) in parts.iter_mut().enumerate() {
+                let seg = &text[cuts[k]..cuts[k + 1]];
+                sc.spawn(move || {
+                    let mut cache = Cache::default();
+                    self.encode_plain_with(seg, &mut cache, part);
+                });
+            }
+        });
+        parts.concat()
+    }
+
     /// Encode a long text on several threads. Cuts only where a piece boundary is certain:
     /// after a newline that is followed by a non-whitespace char.
     pub fn encode_parallel(&self, text: &str, threads: usize) -> Vec<u32> {

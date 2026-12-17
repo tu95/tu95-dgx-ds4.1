@@ -5,7 +5,7 @@
 //! matched to a session for prefix reuse, sent to rank 0, and the streamed ids are decoded, checked
 //! for stop strings and loops, and parsed into reasoning, content and tool calls.
 
-use crate::encoding::{api_tool_name, encode_messages, Delta, EncodeOptions, Encoding, StreamParser, ThinkingMode};
+use crate::encoding::{api_tool_name, encode_messages_prompt, Delta, EncodeOptions, EncodedPrompt, Encoding, StreamParser, ThinkingMode};
 use crate::engine::{EngineClient, Event as EngineEvent};
 use crate::gate::{Gate, Pass, Refused, RETRY_AFTER_S};
 use crate::guard::{LoopGuard, StopMatcher, LINE_WINDOW_TOKENS};
@@ -344,6 +344,7 @@ async fn models(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
 /// What the request asks for, with the prompt rendered.
 pub struct Prepared {
     pub prompt: String,
+    pub special_spans: Option<Vec<(usize, usize)>>,
     pub mode: ThinkingMode,
     pub tools: bool,
     pub stream: bool,
@@ -634,7 +635,9 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
     let mut o = EncodeOptions::new(mode);
     o.reasoning_effort = Some(&budget);
     o.encoding = cfg.encoding;
-    let (prompt, images) = encode_messages(&messages, &o).map_err(|e| format!("cannot encode messages: {e}"))?;
+    let (encoded, images) = encode_messages_prompt(&messages, &o).map_err(|e| format!("cannot encode messages: {e}"))?;
+    let prompt = encoded.text;
+    let special_spans = encoded.special_spans;
     if images.len() > crate::vision::MAX_IMAGES {
         return Err(format!("at most {} images per request", crate::vision::MAX_IMAGES));
     }
@@ -674,6 +677,7 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
     let include_usage = truthy(r.get("stream_options").and_then(|s| s.get("include_usage")));
     Ok(Prepared {
         prompt,
+        special_spans,
         mode,
         tools: !tools.is_empty(),
         stream,
@@ -919,6 +923,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
     let (plan, released, prediction) = {
         let app2 = app.clone();
         let text = p.prompt.clone();
+        let special_spans = p.special_spans.clone();
         let parts = p.prediction.clone();
         tokio::task::spawn_blocking(move || {
             // copy drafts: the prediction's ids, its parts kept apart by an id the engine never drafts
@@ -933,8 +938,14 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
                 pred.extend(app2.tok.encode_parallel(part, app2.cfg.tokenize_threads));
             }
             pred.truncate(app2.cfg.prediction_max);
-            let mut t = app2.sessions.lock().unwrap();
-            let (plan, released) = t.plan(&text, &app2.tok, app2.cfg.tokenize_threads);
+            let (plan, released) = if special_spans.is_some() {
+                let ids = app2.tok.encode_prompt(&EncodedPrompt { text, special_spans }, app2.cfg.tokenize_threads);
+                let mut t = app2.sessions.lock().unwrap();
+                t.plan_ids(ids)
+            } else {
+                let mut t = app2.sessions.lock().unwrap();
+                t.plan(&text, &app2.tok, app2.cfg.tokenize_threads)
+            };
             (plan, released, pred)
         })
         .await
@@ -1023,8 +1034,8 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         if crate::vision::is_request_error(&e) { bad(e) } else { ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), e) }
     })?;
     let ids = {
-        let (app2, text) = (app.clone(), p.prompt.clone());
-        tokio::task::spawn_blocking(move || app2.tok.encode_parallel(&text, app2.cfg.tokenize_threads))
+        let (app2, ep) = (app.clone(), EncodedPrompt { text: p.prompt.clone(), special_spans: p.special_spans.clone() });
+        tokio::task::spawn_blocking(move || app2.tok.encode_prompt(&ep, app2.cfg.tokenize_threads))
             .await
             .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e.to_string()))?
     };

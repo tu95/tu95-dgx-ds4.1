@@ -114,6 +114,13 @@ serve every layer, so 1M positions would need 0.9 GB. Nor do the graphs grow wit
 count). Context length is bounded by the indexer's scan time instead: a one-row step at 256k takes
 0.38 ms longer than at 1k ([Long contexts](#long-contexts)).
 
+The Engram row cache is an anonymous mmap faulted in lazily, so each rank's resident set (and the box's MemAvailable) falls by up to the cache size over the first hours of serving. The new flag
+`--engram-prefault` commits the whole cache at startup instead, with `madvise(MADV_POPULATE_WRITE)`
+in 256 MiB chunks and a fallback that touches each page, so the resident size is flat from the
+first request. The startup session store sizing then does not subtract the cache a second time,
+since it is already resident and already missing from MemAvailable, and the log line prints that.
+Operators who want a hard floor of free memory should combine it with `--session-margin-gib`.
+
 ## The step
 
 A step is R ≤ 8 consecutive positions of one sequence: a decode step (R = 1), a verify step (R ≤ 6)

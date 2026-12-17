@@ -3,7 +3,31 @@
 Fork of `Picom-code/pico-dgx-ds4` (upstream `blaesus/dsgx10` by Andy Shu, MIT).
 Base: `Picom-code/pico-dgx-ds4` `922dddb` (`v2.0` + `v2.8` `DSGB10_END_EARLY=1`). All changes are in `ds41f-4xgx10-switchless/`.
 
-This file is organised as versions. **v3.0.0** (2026-12-15) is this `tu95-dgx-ds4.1` release; upstream **v2** and **v1** follow below unchanged.
+This file is organised as versions. **v3.1.0** (2026-12-17) and **v3.0.0** (2026-12-15) are `tu95-dgx-ds4.1` releases; upstream **v2** and **v1** follow below unchanged.
+
+---
+
+# v3.1.0 (2026-12-17) — `tu95-dgx-ds4.1`
+
+One line: Native `DeepSeek-V4.1-Flash-1214` `--encoding 1214` control-token boundary support, host-only `<1s` `.dsw` overlay patcher (`dsw_patch`) + `model.safetensors.index.json` overlay loader, per-rank ConnectX-7 `NEXT_DEV`/`PREV_DEV` `fleet.conf` overrides, opt-in `--engram-prefault` + tight-cluster `0 GiB` session-store guard, standalone release bundle launcher, and `DEPLOY_AGENT.md` one-sentence Coding Agent deployment playbook — with **zero changes to hot `sm_121a` CUDA Prefill/Decode kernels** (100% bit-exact parity with `v3.0.0`).
+
+## v3.1.0 Engineering Changes
+
+1. **Native `--encoding 1214` (`Encoding::V41_1214`) in `dsfront`** (ported from `Picom-code/pico-dgx-ds4#56` / `MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks@f6f27087`, MIT):
+   - Implements `DeepSeek-V4.1-Flash-1214` `tokenize_prompt()` control-token spans (`EncodedPrompt`, `Tokenizer::encode_plain*`, `Tokenizer::encode_prompt`, `SessionTable::plan_ids`).
+   - Template control tokens and genuine image placeholders retain special token IDs, while literal special-token strings (e.g. `<｜end▁of▁sentence｜>`) inside user messages or tool results tokenize as ordinary BPE text (eliminating control-token prompt injection). The 8 grounding tokens remain special only inside assistant content, reasoning, and tool arguments.
+   - `serve-tp4-ring-cu135.sh` defaults to `--encoding 1214` (overridable via `DSGB10_ENCODING`) and `--max-tokens 262144` (overridable via `MAX_TOKENS`, preventing silent 32K thinking truncation).
+2. **Host-only `dsw_patch` (`<1s` `.safetensors` overlay patcher) & `model.safetensors.index.json` Overlay Support** (from `Picom-code/pico-dgx-ds4#60` & `#58`, MIT):
+   - New `dsw_patch` host-only C++20 utility (`engine/weights/patch.cpp`) applies `.safetensors` overlay shards (e.g. `DERISKED` / abliteration / LoRA `attn.wo_b` patches) directly to existing `rank{0..3}.dsw` without re-converting the full 476 GiB checkpoint. Zero GPU allocation, `FICLONE` or 64 MiB `O_DIRECT` copy into `FILE.tmp` + `fsync` + atomic rename (zero page-cache bloat), full format coverage (`Natural`/`L1`/`L2`/`L3`), fail-closed validation, and full per-tensor + TOC CRC32C updates.
+   - `Checkpoint::open()` (`engine/weights/safetensors.cpp`) honors `model.safetensors.index.json` `weight_map` when present so overlay shards cleanly override base shards without duplicate-key aborts during `dsw_convert` / `dsw_verify`.
+3. **Per-rank `fleet.conf` ConnectX-7 NIC Overrides** (from `Picom-code/pico-dgx-ds4#57`, MIT):
+   - Supports optional `RANK<r>_NEXT_DEV0/1` and `RANK<r>_PREV_DEV0/1` keys in `fleet.conf` (`fleet.cpp`, `ring.cpp`, `ring_config.h`, `fleet.sh`) for switchless 200G rings with swapped/asymmetric `f0/f1` port cabling; 100% backwards-compatible.
+4. **Long-Uptime Memory Reliability (`--engram-prefault` + Tight-Cluster Session-Store Guard)** (from `Picom-code/pico-dgx-ds4#55` & `MiaAI-Lab@20e3874`, MIT):
+   - Opt-in `--engram-prefault` (`ENGRAM_PREFAULT=1` in launcher) commits the 4 GiB Engram hot-row cache via `madvise(MADV_POPULATE_WRITE)` at startup so `MemAvailable` remains flat under sustained traffic instead of drifting downward lazily, and avoids double-subtracting the cache in session-store sizing.
+   - Tight-cluster `0 GiB` session-store guard (`engine/server/main.cpp`): if default margin leaves `< 1.0 GiB` for the RAM session store, automatically relaxes effective margin down to a `2.0 GiB` floor and logs a clear warning (with page-cache drop guidance) if `state_capacity() == 0`.
+5. **Standalone Release Bundle & Autonomous Coding Agent Playbook (`DEPLOY_AGENT.md`)**:
+   - `serve-tp4-ring-cu135.sh` and `service.sh` now auto-detect both git checkout and extracted prebuilt release tarball layouts (`scripts/` + `bin/` + `tools/evict_cache.py`), and the prebuilt ARM64 tarball now ships the complete toolset (`dsgb10_rank`, `dsfront`, `dsgb10_webui`, `dsw_patch`, `dsw_convert`, `dsw_verify`, `engram_pack`, `ring_test`).
+   - Added [`DEPLOY_AGENT.md`](DEPLOY_AGENT.md) and a copy-pasteable one-sentence Coding Agent deployment prompt in `README.md`.
 
 ---
 

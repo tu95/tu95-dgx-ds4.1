@@ -93,6 +93,7 @@ struct StoreConfig {
   std::string shard[kLayers];         // KitShard: engram-l1-r{rank}of4.bin, engram-l14-r{rank}of4.bin
   std::string checkpoint;             // Checkpoint: the checkpoint directory
   size_t cache_bytes = size_t(4) << 30;  // hot-row cache; 0 disables it
+  bool prefault_cache = false;           // commit the whole cache at startup instead of on first read
   int queue_depth = 128;              // reads in flight
   int spin_us = 1000000;              // the worker busy-polls this long after its last work before it
                                       // sleeps (-1: never sleeps); waking a sleeping worker costs the

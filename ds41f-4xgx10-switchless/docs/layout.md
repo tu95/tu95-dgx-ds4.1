@@ -242,6 +242,10 @@ dsw_convert --ckpt DIR --rank R --out FILE [--threads 8] [--mem-gib 6]
 # un-tile and compare every byte against the checkpoint, check CRCs, padding and the wo_a scales,
 # and check every text-model tensor is referenced exactly once
 dsw_verify --ckpt DIR --file FILE
+# patch a rank file from one or more safetensors overlay shards without re-converting the full checkpoint
+# (host-only, O_DIRECT copy/FICLONE into FILE.tmp + atomic rename; updates per-tensor and TOC CRCs)
+dsw_patch --in FILE --overlay OVERLAY.safetensors [--overlay ...] --out OUT.dsw [--rank R] [--dry-run]
+dsw_patch --in-place COPY.dsw --overlay OVERLAY.safetensors [--rank R] [--threads 8]
 # time loading onto the GPU, optionally a subset, optionally checking every tensor's CRC on the device copy
 dsw_load FILE [--threads 4] [--chunk-mib 64] [--limit-gib G] [--only SUBSTR] [--verify-crc] [--rank R]
 # rank 0 only: the kernels' tiling and GEMVs against the kernel tests' reference data (~/dsgb10-data/kerneltests)

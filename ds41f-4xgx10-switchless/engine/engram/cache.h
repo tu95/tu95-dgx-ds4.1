@@ -34,6 +34,32 @@ inline void* big_alloc(size_t bytes) {
   return p;
 }
 
+#ifndef MADV_POPULATE_WRITE
+#define MADV_POPULATE_WRITE 23
+#endif
+
+// Commit the pages of a mapping now, before serving starts, so its resident size is its full size
+// from the first request. Where the kernel supports it, one madvise per chunk does the whole job;
+// otherwise write one zero byte per page (the memory is already zero, so the contents are unchanged).
+inline void prefault_pages(void* p, size_t bytes) {
+  uint8_t* const base = static_cast<uint8_t*>(p);
+  constexpr size_t kChunk = size_t(256) << 20;
+  bool advised = true;
+  for (size_t off = 0; off < bytes; off += kChunk) {
+    const size_t n = std::min(kChunk, bytes - off);
+    if (madvise(base + off, n, MADV_POPULATE_WRITE) != 0) {
+      if (errno == EINVAL || errno == ENOSYS) {
+        advised = false;
+        break;
+      }
+      die("engram: prefaulting %zu bytes: %s", bytes, strerror(errno));
+    }
+  }
+  if (advised) return;
+  for (size_t off = 0; off < bytes; off += 4096)
+    *reinterpret_cast<volatile uint8_t*>(base + off) = 0;
+}
+
 // Slot indices in an open-addressing table; the keys live with the caller (key_of(slot)).
 struct SlotTable {
   std::vector<uint32_t> t;

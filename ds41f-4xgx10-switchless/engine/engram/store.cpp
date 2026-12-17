@@ -2,6 +2,7 @@
 // bookkeeping of reads in flight. The control thread hands it Requests through a ring; the worker
 // resolves each owned cell from the cache, by joining a read already in flight, or by a new
 // O_DIRECT read of the smallest 512-byte-aligned window around the record.
+#include <cstdio>
 #include <fcntl.h>
 #include <linux/futex.h>
 #include <pthread.h>
@@ -44,11 +45,17 @@ struct RowCache {
   ClockIndex idx;
   uint8_t* data = nullptr;
 
-  void init(size_t bytes) {
+  void init(size_t bytes, bool prefault = false) {
     const size_t slots = bytes / kRowBytes;
     if (!slots) return;
     data = static_cast<uint8_t*>(big_alloc(slots * kRowBytes));
     idx.init(slots);
+    if (prefault) {
+      const auto t0 = std::chrono::steady_clock::now();
+      prefault_pages(data, slots * kRowBytes);
+      const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      printf("engram: row cache %zu MiB committed at start in %.2f s\n", (slots * kRowBytes) >> 20, secs);
+    }
   }
   ~RowCache() {
     if (data) munmap(data, idx.slots() * kRowBytes);
@@ -162,7 +169,7 @@ struct Store::Impl {
     inflight.init(max_miss * 2);
     waiters.resize(max_wait);
     for (size_t i = max_wait; i-- > 0;) free_waiters.push_back(uint32_t(i));
-    cache.init(cfg.cache_bytes);
+    cache.init(cfg.cache_bytes, cfg.prefault_cache);
     worker = std::thread([this] { run(); });
   }
 

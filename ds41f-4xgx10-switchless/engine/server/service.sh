@@ -178,7 +178,10 @@ freeze() {  # the binaries as they are now, here, and the fleet file beside the 
     cp "$BIN" "$H/bin/$NAME.new" && mv -f "$H/bin/$NAME.new" "$H/bin/$NAME" &&
     cp "$FLEET" "$H/bin/fleet.conf.new" && mv -f "$H/bin/fleet.conf.new" "$H/bin/fleet.conf" &&
     cp "$FBIN" "$H/bin/dsfront.new" && mv -f "$H/bin/dsfront.new" "$H/bin/dsfront" &&
-    cp "$SRC/engine/server/tools/evict_cache.py" "$H/bin/"
+    local evict="$SRC/engine/server/tools/evict_cache.py"
+    [ -f "$evict" ] || evict="$(dirname "$SELF")/tools/evict_cache.py"
+    [ -f "$evict" ] || evict="$(dirname "$SELF")/../tools/evict_cache.py"
+    cp "$evict" "$H/bin/"
 }
 BOXES=0
 freeze_boxes() {  # the frozen engine and fleet file on every worker, once, before the engine's first
