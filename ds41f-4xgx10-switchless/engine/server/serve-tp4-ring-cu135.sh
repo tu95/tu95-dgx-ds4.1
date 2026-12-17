@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Production launcher for tu95-dgx-ds4.1 v3.2.0 on 4x DGX Spark (switchless 200G ConnectX-7 TP=4 ring)
+# Production launcher for tu95-dgx-ds4.1 v0.0.1 on 4x DGX Spark (switchless 200G ConnectX-7 TP=4 ring)
+# 100% full-precision target model (zero extra quantization, zero lossy routing/pruning, ENABLE_OEA=0 by default).
 # Built with CUDA 13.5.1 + FULL LTO + Static CUDA Graphs + Lossless sm_121a Prefill & Decode MoE kernels +
-# Native MXFP4/FP8 DSpark Drafter + R=1..16 Certified Head + Consensus PLD + High-QD io_uring SSD KV Pool.
+# Native MXFP4/FP8 DSpark Drafter (strictly verified by full target) + R=1..16 Certified Head + Consensus PLD + High-QD io_uring SSD KV Pool.
 # Works seamlessly from either a git checkout (engine/server/) or an extracted release tarball (scripts/).
 # Usage:
 #   ./serve-tp4-ring-cu135.sh start|stop|restart|status
@@ -12,7 +13,7 @@ set -euo pipefail
 #   DSGB10_ENCODING=1214 (1214|1017|v4.1)    MAX_TOKENS=262144
 #   DSGB10_CUDA_LIB=/path/to/cuda135/compat:/path/to/cuda135/lib64
 #   ENGRAM_PREFAULT=1 (commit 4 GiB Engram cache at start)
-#   ENABLE_OEA=0 (strictly lossless multi-user)   ENABLE_VISION=0
+#   ENABLE_OEA=0 (default 0: 100% strictly lossless at all concurrencies; set 1 only to opt into batch MoE re-routing)   ENABLE_VISION=1
 
 ACTION="${1:-status}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -83,7 +84,7 @@ elif [ -d "$HOME/cuda135/compat" ]; then
 fi
 
 OEA_ARGS=""
-if [ "${ENABLE_OEA:-1}" = "1" ]; then
+if [ "${ENABLE_OEA:-0}" = "1" ]; then
   OEA_ARGS="--setenv DSGB10_OEA=4,16,9"
 fi
 

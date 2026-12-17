@@ -4,12 +4,12 @@
 
 ---
 
-## 0. Target Architecture & Default Production Profile (`v3.2.0`)
+## 0. Target Architecture & Default Production Profile (`v0.0.1` — 100% Full-Precision DeepSeek)
 
-- **Model**: Official `deepseek-ai/DeepSeek-V4.1-Flash-1214` (or any compatible `.safetensors` overlay patched via `dsw_patch`, e.g. `DERISKED-FP8` / abliterated overlays).
+- **Model**: Official `deepseek-ai/DeepSeek-V4.1-Flash-1214` native weights (official FP8/BF16 format — **zero added quantization, zero expert pruning, zero relaxed acceptance, and `ENABLE_OEA=0` zero lossy multi-user MoE re-routing by default**; optional `.safetensors` overlays supported via `dsw_patch`).
 - **Default Context Slots (Full-Scale, Do NOT Downgrade)**: **`16 × 1M` full-context slots** (`--max-ctx 1048576 --slots 16 --big-slots 16`) enabled out of the box — every single one of the 16 concurrent slots gets the full 1M context window (`16M` aggregate slot capacity).
 - **Default Local NVMe KV Cache Pool (`io_uring` High-QD + Partial Unspill, Explicit Disk Notice to User)**: **`128 GiB` per node on local NVMe SSD** (`--disk-gib 128`, 4 nodes = **`512 GiB` cluster KV Cache pool**, stored in `~/dsgb10/spill`, `11.0 GB/s` `io_uring` cold restore). **Explicitly inform the user** that this directly allocates up to `128 GiB` of local hard-drive space on each DGX Spark as a persistent L2 KV Cache pool (for fast long-context/multi-turn cache reuse and restart persistence); users with tighter disks can override via `DISK_GIB=<N>`.
-- **Engine**: `tu95-dgx-ds4.1 v3.2.0` — 100% strictly target-lossless Blackwell `sm_121a` Prefill (`14.5k–14.9k tok/s` cold) & per-operator optimized Decode (`1u chat 84.1 / code 152.0`, `JSON 173.4`, `tool_call 301.5`, `8u/16u distinct 356 / 422`, `file rewrite 8K 540`, `qeval 71/75` 0 flips), CUDA 13.5.1 Full-LTO static binary, native `--encoding 1214`, `--max-tokens 262144`.
+- **Engine**: `tu95-dgx-ds4.1 v0.0.1` — 100% full-precision Blackwell `sm_121a` Prefill (`14.5k–14.9k tok/s` cold) & Decode (`1u chat 84.1 / code 152.0`, `JSON 173.4`, `tool_call 301.5`, pure `OEA=0` `distinct 8/16 294 / 361`, `copies 16 431`, `file rewrite 8K 540`, `qeval 71/75` 0 flips), CUDA 13.5.1 Full-LTO static binary, native `--encoding 1214`, `--max-tokens 262144`.
 - **Services on Rank 0**:
   - OpenAI-compatible API + Prometheus `/metrics`: `http://127.0.0.1:8888/v1` (or LAN IP via `DSGB10_ADDR`)
   - Pure C++20 Multi-Node Real-Time Web UI & Benchmark Dashboard (`dsgb10_webui`, ~4 MiB RAM, auto-detects `~/dsgb10/fleet.conf` for 4-node live GPU temps/power/load): `http://<rank0-ip>:8000/`
@@ -49,12 +49,12 @@ Checklist:
 
 ---
 
-## 2. Pull Prebuilt `v3.2.0` ARM64 Release Bundle (Zero Compilation)
+## 2. Pull Prebuilt `v0.0.1` ARM64 Release Bundle (Zero Compilation)
 
 Fetch the verified `aarch64` `sm_121a` CUDA 13.5 Full-LTO release tarball on Rank 0:
 
 ```bash
-RELEASE_TAG="v3.2.0"
+RELEASE_TAG="v0.0.1"
 TARBALL="tu95-dgx-ds4.1-${RELEASE_TAG}-aarch64-sm121a-cu135.tar.gz"
 BASE_URL="${GH_MIRROR:-}https://github.com/tu95/tu95-dgx-ds4.1/releases/download/${RELEASE_TAG}"
 
@@ -206,7 +206,7 @@ nohup python3 "$BUNDLE_DIR/tools/vision/vision_encoder.py" \
   > ~/dsgb10/logs/vision.log 2>&1 &
 ```
 
-### 6.2 Start the 4× DGX Spark Engine (`v3.2.0`, Default `16×1M` Slots + `128 GiB/Node` Local `io_uring` SSD KV Cache Pool)
+### 6.2 Start the 4× DGX Spark Engine (`v0.0.1`, 100% Full-Precision `ENABLE_OEA=0`, Default `16×1M` Slots + `128 GiB/Node` Local `io_uring` SSD KV Cache Pool)
 
 > **User Disk Notice**: By default, `serve-tp4-ring-cu135.sh` opens all **`16 × 1M` full-context slots** (`--max-ctx 1048576 --slots 16 --big-slots 16`) and allocates **`128 GiB` of local NVMe disk per node** (`--disk-gib 128`, 4 nodes = `512 GiB` total) in `~/dsgb10/spill` as the persistent `io_uring` KV Cache pool. Clearly let the user know this directly uses up to `128 GiB` of local disk per node (override with `DISK_GIB=<N>` if needed).
 
@@ -218,16 +218,17 @@ DSGB10_PORT="${DSGB10_PORT:-8888}" \
 DSGB10_ENCODING=1214 \
 MAX_TOKENS=262144 \
 DISK_GIB=128 \
+ENABLE_OEA=0 \
 "$BUNDLE_DIR/scripts/serve-tp4-ring-cu135.sh" start
 ```
 
 Useful optional environment variables:
 - `DISK_GIB=128` — local NVMe KV Cache disk pool per node (default **`128 GiB/node` = `512 GiB` cluster total**; directly uses local SSD space in `~/dsgb10/spill`).
+- `ENABLE_OEA=0` — **default `0`** (100% full-precision native Top-6 MoE routing across all 1–16 concurrent users; zero lossy routing).
 - `DSGB10_ADDR="127.0.0.1 <rank0-lan-ip>"` — bind both loopback and private LAN IP (never `0.0.0.0`).
 - `ENGRAM_PREFAULT=1` — commit the 4 GiB Engram hot-row cache at startup via `MADV_POPULATE_WRITE` so `MemAvailable` stays completely flat over long production uptime.
-- `ENABLE_OEA=0` — disable OEA if you require strict multi-user determinism.
 - `ENABLE_VISION=0` — disable Vision sidecar if not started.
-- Instant `v3.2.0` per-feature kill-switches via `EXTRA_ENGINE_ARGS` (for A/B or rollback without changing binaries): `--setenv DSGB10_DRAFT_FP4=0`, `--setenv DSGB10_DRAFT_SC=0`, `--setenv DSGB10_PLD=0`, `--setenv DSGB10_SPEC_FUSE_AG=0 --setenv DSGB10_SPEC_FUSE_HC=0`, `--setenv DSGB10_AR_BULK=12,17 --setenv DSGB10_FUSED_MOE=12`.
+- Per-feature kill-switches via `EXTRA_ENGINE_ARGS` (for A/B without changing binaries): `--setenv DSGB10_DRAFT_FP4=0`, `--setenv DSGB10_DRAFT_SC=0`, `--setenv DSGB10_PLD=0`, `--setenv DSGB10_SPEC_FUSE_AG=0 --setenv DSGB10_SPEC_FUSE_HC=0`, `--setenv DSGB10_AR_BULK=12,17 --setenv DSGB10_FUSED_MOE=12`.
 
 ### 6.3 Start Pure C++20 Multi-Node Real-Time Web UI (`dsgb10_webui`, Port `8000`)
 
