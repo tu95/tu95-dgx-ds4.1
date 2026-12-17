@@ -70,10 +70,15 @@ struct BlockW {
   // their 9 collectives.
   const float *attn_fn_all = nullptr, *ffn_fn_all = nullptr;
   const uint8_t* gate_all = nullptr;
+  // Optional drafter-only quantized copies (DSGB10_DRAFT_FP4): target model stays 100% untouched.
+  const uint8_t *wq_b_fp4 = nullptr, *wq_b_fp4_s = nullptr;
+  const uint8_t *wo_b_fp4 = nullptr, *wo_b_fp4_s = nullptr;
+  const uint8_t *gate_fp8 = nullptr, *gate_fp8_s = nullptr;
 };
 struct Weights {
   BlockW b[kBlocks];
   const uint8_t *main_proj, *main_proj_s;  // e4m3 [1280][15360] L1 (this rank's outputs), ue8m0 [40][480]
+  const uint8_t *main_proj_fp4 = nullptr, *main_proj_fp4_s = nullptr;  // optional MXFP4 L3 (DSGB10_DRAFT_FP4=2)
   const uint16_t *main_norm, *norm;        // mtp.0.main_norm; mtp.2.norm (the head's)
   const uint16_t* embed;                   // bf16 [129280][5120], the main model's (replicated)
   const uint8_t* head;                     // bf16 [32320][5120] L2, the main model's vocab slice
@@ -175,6 +180,11 @@ class Comm {
   virtual void all_gather(const GatherSeg* segs, int n, cudaStream_t s) = 0;
   // dst [n] = bf16(the fp32 sum over the ranks of src [n], in rank order); src bf16 (f32 false) or fp32 partials
   virtual void all_reduce(const void* src, bool f32, uint16_t* dst, size_t n, cudaStream_t s) = 0;
+  // Optional fused all_reduce + hc_post (bit-identical to all_reduce + attn::hc_post); returns false if unsupported.
+  virtual bool all_reduce_hc(const void* src, bool f32, int R, const uint16_t* res, const float* post,
+                             const float* comb, uint16_t* dst, cudaStream_t s) {
+    return false;
+  }
   // dst = the largest candidate over the ranks (ties: the lowest id)
   virtual void argmax(const Cand* src, Cand* dst, cudaStream_t s) = 0;
   // The same for `rows` candidates at once (dst[r] from src[r] of every rank, rows independent; a batch pass's

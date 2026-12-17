@@ -26,7 +26,7 @@ void print_usage(const char* prog) {
         "Pure C++20 Real-Time Web Dashboard for tu95-dgx-ds4.1 (4x DGX Spark / DeepSeek-V4.1-Flash)\n\n"
         "Options:\n"
         "  --addr IP            Bind address (default: 127.0.0.1)\n"
-        "  --port PORT          HTTP port (default: 8090)\n"
+        "  --port PORT          HTTP port (default: 8000)\n"
         "  --web-dir DIR        Static web assets directory (default: web)\n"
         "  --model NAME         Display model name (default: deepseek-v4.1-flash)\n"
         "  --slots N            Slot count (default: 16, max 32)\n"
@@ -36,7 +36,9 @@ void print_usage(const char* prog) {
         "  --key-file FILE      API key file protecting this Web UI (chmod 600)\n"
         "  --rank-log FILE      Optional rank.0.log path to tail in sidecar mode\n"
         "  --front-log FILE     Optional front.log path to tail in sidecar mode\n"
-        "  --scrape-metrics     Poll upstream GET /metrics every 1s (sidecar mode)\n"
+        "  --fleet FILE         Fleet config (default: ~/dsgb10/fleet.conf if present) for multi-node GPU temps\n"
+        "  --no-fleet           Disable multi-node fleet probing\n"
+        "  --scrape-metrics     Poll upstream GET /metrics every 500ms (sidecar mode)\n"
         "  --demo               Run live 16-slot prefill/decode simulation (for local preview)\n"
         "  -h, --help           Show this help\n",
         prog);
@@ -51,7 +53,8 @@ int main(int argc, char** argv) {
 
     dswebui::ClusterInfo info;
     dswebui::WebUiConfig cfg;
-    std::string key_file, up_key_file, rank_log, front_log;
+    std::string key_file, up_key_file, rank_log, front_log, fleet_file;
+    bool no_fleet = false;
     bool demo = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -88,6 +91,10 @@ int main(int argc, char** argv) {
             rank_log = need("--rank-log");
         } else if (a == "--front-log") {
             front_log = need("--front-log");
+        } else if (a == "--fleet") {
+            fleet_file = need("--fleet");
+        } else if (a == "--no-fleet") {
+            no_fleet = true;
         } else if (a == "--scrape-metrics") {
             cfg.scrape_upstream_metrics = true;
         } else if (a == "--demo") {
@@ -118,6 +125,24 @@ int main(int argc, char** argv) {
     dswebui::TelemetryHub hub(info);
     if (!rank_log.empty() || !front_log.empty()) {
         hub.set_log_tail_paths(rank_log, front_log);
+    }
+    if (!no_fleet && !demo) {
+        if (fleet_file.empty()) {
+            const char* home = std::getenv("HOME");
+            if (home && *home) {
+                std::string cand = std::string(home) + "/dsgb10/fleet.conf";
+                if (FILE* f = std::fopen(cand.c_str(), "r")) {
+                    std::fclose(f);
+                    fleet_file = std::move(cand);
+                }
+            }
+        }
+        if (!fleet_file.empty()) {
+            auto nodes = dswebui::TelemetryHub::parse_fleet_conf(fleet_file);
+            if (!nodes.empty()) {
+                hub.set_fleet_nodes(std::move(nodes));
+            }
+        }
     }
 
     dswebui::WebUiServer server(hub, cfg);

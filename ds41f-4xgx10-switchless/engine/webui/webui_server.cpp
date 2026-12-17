@@ -558,7 +558,7 @@ void WebUiServer::Impl::serve_static_asset(const WebUiServer& self, const std::f
 
 void WebUiServer::Impl::scraper_loop(WebUiServer& self) {
     while (!self.stopping_.load(std::memory_order_acquire)) {
-        for (int i = 0; i < 10 && !self.stopping_.load(std::memory_order_acquire); ++i) {
+        for (int i = 0; i < 5 && !self.stopping_.load(std::memory_order_acquire); ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
         if (self.stopping_.load(std::memory_order_acquire) || !has_upstream) break;

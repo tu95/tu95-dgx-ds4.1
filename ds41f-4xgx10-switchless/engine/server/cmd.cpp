@@ -248,7 +248,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
   int launched = 1, prev_rows = 1;
   const bool sw_on = cs && CopyKnobs::get().sw;  // copy drafts
   bool sw_wait = false;
-  if (c.ahead && c.pos0 + 1 <= feed) verify(c.pos0 + 1 + kD), ++launched;
+  if (c.ahead && c.pos0 + 1 <= feed) verify(c.pos0 + 1 + (model::kDecodeRows - 1)), ++launched;
   for (int i = 0;; ++i) {
     wd.started = now_s();
     const model::SampleOut& o = m.wait(first + i);
@@ -302,7 +302,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     e.written = std::max(e.written, o.pos0 + std::max(o.step_rows, o.rows + dspark::draft_rows()));  // blk7: the block's rows
     if (i > 0) {
       ++e.vsteps, e.verified += o.step_rows - 1, e.accepted += o.rows - 1;
-      ++e.rows_hist[std::min(o.step_rows - 1, kD)];
+      ++e.rows_hist[std::clamp(o.step_rows - 1, 0, model::kDecodeRows - 1)];
     }
     if (i > 4)  // the step before (done; past the graphs' captures): its GPU time by its rows
       e.gpu_ms[prev_rows] += m.gpu_ms(first + i - 1), ++e.gpu_n[prev_rows];
@@ -372,7 +372,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     }
     // the step after it starts at most at next_pos0 + next_rows (every draft accepted)
     if (c.ahead && !sw_wait && launched == i + 2 && o.next_pos0 + o.next_rows <= feed)
-      verify(o.next_pos0 + o.next_rows + kD), ++launched;
+      verify(o.next_pos0 + o.next_rows + (model::kDecodeRows - 1)), ++launched;
     g_t_launch.push_back(now_s());
   }
 }
@@ -430,7 +430,7 @@ DecodeEnd copy_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     tot.fed = cc.pos0 - c.pos0 + e.fed, tot.last = e.last, tot.why = e.why;
     tot.written = std::max(tot.written, e.written);
     tot.vsteps += e.vsteps, tot.verified += e.verified, tot.accepted += e.accepted;
-    for (int r = 0; r <= model::ops::kDrafts; ++r) tot.rows_hist[r] += e.rows_hist[r];
+    for (int r = 0; r < model::kDecodeRows; ++r) tot.rows_hist[r] += e.rows_hist[r];
     for (int r = 0; r <= model::kMaxRows; ++r) tot.gpu_ms[r] += e.gpu_ms[r], tot.gpu_n[r] += e.gpu_n[r];
     if (e.gate_n) {
       tot.gate_min = tot.gate_n ? std::min(tot.gate_min, e.gate_min) : e.gate_min;

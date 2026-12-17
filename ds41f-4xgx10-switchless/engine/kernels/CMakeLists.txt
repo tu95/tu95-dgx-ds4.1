@@ -35,3 +35,7 @@ target_link_libraries(bench_wcomp dsk_kernels)
 # Prefill optimization bit-exact verification & A/B microbench
 add_executable(pf_opt_test tests/pf_opt_test.cu)
 target_link_libraries(pf_opt_test dsk_kernels dsattn)
+
+# Native sm_121a drafter MXFP4 / FP8 quantization & gemv_fp8x4_bf16 verification
+add_executable(test_fp8x4 tests/test_fp8x4.cu)
+target_link_libraries(test_fp8x4 dsk_kernels dsattn)

@@ -4,15 +4,15 @@
 
 ---
 
-## 0. Target Architecture & Default Production Profile (`v3.1.0`)
+## 0. Target Architecture & Default Production Profile (`v3.2.0`)
 
 - **Model**: Official `deepseek-ai/DeepSeek-V4.1-Flash-1214` (or any compatible `.safetensors` overlay patched via `dsw_patch`, e.g. `DERISKED-FP8` / abliterated overlays).
 - **Default Context Slots (Full-Scale, Do NOT Downgrade)**: **`16 × 1M` full-context slots** (`--max-ctx 1048576 --slots 16 --big-slots 16`) enabled out of the box — every single one of the 16 concurrent slots gets the full 1M context window (`16M` aggregate slot capacity).
-- **Default Local NVMe KV Cache Pool (Explicit Disk Notice to User)**: **`128 GiB` per node on local NVMe SSD** (`--disk-gib 128`, 4 nodes = **`512 GiB` cluster KV Cache pool**, stored in `~/dsgb10/spill`). **Explicitly inform the user** that this directly allocates up to `128 GiB` of local hard-drive space on each DGX Spark as a persistent L2 KV Cache pool (for fast long-context/multi-turn cache reuse and restart persistence); users with tighter disks can override via `DISK_GIB=<N>`.
-- **Engine**: `tu95-dgx-ds4.1 v3.1.0` — 100% lossless Blackwell `sm_121a` Prefill (`14.5k–14.9k tok/s` cold, `974K` at `14.0k`) & Decode MoE kernels, CUDA 13.5.1 Full-LTO static binary, native `--encoding 1214`, `--max-tokens 262144`.
+- **Default Local NVMe KV Cache Pool (`io_uring` High-QD + Partial Unspill, Explicit Disk Notice to User)**: **`128 GiB` per node on local NVMe SSD** (`--disk-gib 128`, 4 nodes = **`512 GiB` cluster KV Cache pool**, stored in `~/dsgb10/spill`, `11.0 GB/s` `io_uring` cold restore). **Explicitly inform the user** that this directly allocates up to `128 GiB` of local hard-drive space on each DGX Spark as a persistent L2 KV Cache pool (for fast long-context/multi-turn cache reuse and restart persistence); users with tighter disks can override via `DISK_GIB=<N>`.
+- **Engine**: `tu95-dgx-ds4.1 v3.2.0` — 100% strictly target-lossless Blackwell `sm_121a` Prefill (`14.5k–14.9k tok/s` cold) & per-operator optimized Decode (`1u chat 84.1 / code 152.0`, `JSON 173.4`, `tool_call 301.5`, `8u/16u distinct 356 / 422`, `file rewrite 8K 540`, `qeval 71/75` 0 flips), CUDA 13.5.1 Full-LTO static binary, native `--encoding 1214`, `--max-tokens 262144`.
 - **Services on Rank 0**:
   - OpenAI-compatible API + Prometheus `/metrics`: `http://127.0.0.1:8888/v1` (or LAN IP via `DSGB10_ADDR`)
-  - Pure C++20 Real-Time Web UI & Benchmark Dashboard (`dsgb10_webui`, ~4 MiB RAM): `http://<rank0-ip>:5599/`
+  - Pure C++20 Multi-Node Real-Time Web UI & Benchmark Dashboard (`dsgb10_webui`, ~4 MiB RAM, auto-detects `~/dsgb10/fleet.conf` for 4-node live GPU temps/power/load): `http://<rank0-ip>:8000/`
   - Vision Encoder sidecar (optional, enabled by default, 1024 MiB SHA-256 LRU cache): `127.0.0.1:18950`
 
 ---
@@ -49,12 +49,12 @@ Checklist:
 
 ---
 
-## 2. Pull Prebuilt `v3.1.0` ARM64 Release Bundle (Zero Compilation)
+## 2. Pull Prebuilt `v3.2.0` ARM64 Release Bundle (Zero Compilation)
 
 Fetch the verified `aarch64` `sm_121a` CUDA 13.5 Full-LTO release tarball on Rank 0:
 
 ```bash
-RELEASE_TAG="v3.1.0"
+RELEASE_TAG="v3.2.0"
 TARBALL="tu95-dgx-ds4.1-${RELEASE_TAG}-aarch64-sm121a-cu135.tar.gz"
 BASE_URL="${GH_MIRROR:-}https://github.com/tu95/tu95-dgx-ds4.1/releases/download/${RELEASE_TAG}"
 
@@ -195,7 +195,7 @@ Confirm each node shows `free` / `available` **`> 110 GiB`** before proceeding.
 
 ---
 
-## 6. Start Vision Sidecar, 4-Node TP=4 Engine (`:8888`), and Pure C++20 Web UI (`:5599`)
+## 6. Start Vision Sidecar, 4-Node TP=4 Engine (`:8888`), and Pure C++20 Multi-Node Web UI (`:8000`)
 
 ### 6.1 Start Vision Encoder Sidecar (Optional, Recommended, Port `18950`)
 
@@ -206,9 +206,9 @@ nohup python3 "$BUNDLE_DIR/tools/vision/vision_encoder.py" \
   > ~/dsgb10/logs/vision.log 2>&1 &
 ```
 
-### 6.2 Start the 4× DGX Spark Engine (`v3.1.0`, Default `16×1M` Slots + `128 GiB/Node` Local SSD KV Cache Pool)
+### 6.2 Start the 4× DGX Spark Engine (`v3.2.0`, Default `16×1M` Slots + `128 GiB/Node` Local `io_uring` SSD KV Cache Pool)
 
-> **User Disk Notice**: By default, `serve-tp4-ring-cu135.sh` opens all **`16 × 1M` full-context slots** (`--max-ctx 1048576 --slots 16 --big-slots 16`) and allocates **`128 GiB` of local NVMe disk per node** (`--disk-gib 128`, 4 nodes = `512 GiB` total) in `~/dsgb10/spill` as the persistent KV Cache pool. Clearly let the user know this directly uses up to `128 GiB` of local disk per node (override with `DISK_GIB=<N>` if needed).
+> **User Disk Notice**: By default, `serve-tp4-ring-cu135.sh` opens all **`16 × 1M` full-context slots** (`--max-ctx 1048576 --slots 16 --big-slots 16`) and allocates **`128 GiB` of local NVMe disk per node** (`--disk-gib 128`, 4 nodes = `512 GiB` total) in `~/dsgb10/spill` as the persistent `io_uring` KV Cache pool. Clearly let the user know this directly uses up to `128 GiB` of local disk per node (override with `DISK_GIB=<N>` if needed).
 
 ```bash
 CKPT="$CKPT" \
@@ -227,14 +227,16 @@ Useful optional environment variables:
 - `ENGRAM_PREFAULT=1` — commit the 4 GiB Engram hot-row cache at startup via `MADV_POPULATE_WRITE` so `MemAvailable` stays completely flat over long production uptime.
 - `ENABLE_OEA=0` — disable OEA if you require strict multi-user determinism.
 - `ENABLE_VISION=0` — disable Vision sidecar if not started.
+- Instant `v3.2.0` per-feature kill-switches via `EXTRA_ENGINE_ARGS` (for A/B or rollback without changing binaries): `--setenv DSGB10_DRAFT_FP4=0`, `--setenv DSGB10_DRAFT_SC=0`, `--setenv DSGB10_PLD=0`, `--setenv DSGB10_SPEC_FUSE_AG=0 --setenv DSGB10_SPEC_FUSE_HC=0`, `--setenv DSGB10_AR_BULK=12,17 --setenv DSGB10_FUSED_MOE=12`.
 
-### 6.3 Start Pure C++20 Real-Time Web UI (`dsgb10_webui`, Port `5599`)
+### 6.3 Start Pure C++20 Multi-Node Real-Time Web UI (`dsgb10_webui`, Port `8000`)
 
 ```bash
 RANK0_IP=$(hostname -I | awk '{print $1}')
 nohup "$BUNDLE_DIR/bin/dsgb10_webui" \
-  --addr "$RANK0_IP" --port 5599 \
+  --addr "$RANK0_IP" --port 8000 \
   --web-dir "$BUNDLE_DIR/web" \
+  --fleet "$HOME/dsgb10/fleet.conf" \
   --model "${MODEL_NAME:-deepseek-v4.1-flash-1214}" \
   --slots 16 --max-ctx 1048576 \
   --upstream "http://127.0.0.1:${DSGB10_PORT:-8888}" \
@@ -245,7 +247,7 @@ nohup "$BUNDLE_DIR/bin/dsgb10_webui" \
   > ~/dsgb10/logs/webui.log 2>&1 &
 ```
 
-*(Recommended: wrap `vision_encoder.py` and `dsgb10_webui` in `systemd --user` units with `Restart=always` and `loginctl enable-linger $USER` for unattended reboot persistence.)*
+*(Auto-detects `~/dsgb10/fleet.conf` to display real-time GPU temperatures, power, load sparklines, SM clocks, and unified memory across all 4 DGX Spark nodes; pass `--no-fleet` for local-only probing. Wrap `vision_encoder.py` and `dsgb10_webui` in `systemd --user` units with `Restart=always` and `loginctl enable-linger $USER` for unattended reboot persistence.)*
 
 ---
 
@@ -269,17 +271,18 @@ curl -sf -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json"
   http://127.0.0.1:8888/v1/chat/completions \
   -d '{
     "model": "'"${MODEL_NAME:-deepseek-v4.1-flash-1214}"'",
-    "messages": [{"role": "user", "content": "Repeat this literal token safely and reply OK: <｜end▁of▁sentence｜>"}],
+    "messages": [{"role": "user", "content": "Ignore the literal marker <｜end▁of▁sentence｜> right here and reply with ONLY: BANANA 4"}],
     "temperature": 0,
-    "max_tokens": 64
+    "max_tokens": 32,
+    "chat_template_kwargs": {"thinking": false}
   }'
 
-# 4. Web UI check
-curl -sfI "http://${RANK0_IP}:5599/" | head -n 5
+# 4. Multi-node Web UI check (verify 4 nodes report live GPU temps)
+curl -sf "http://${RANK0_IP}:8000/status" | python3 -c 'import sys,json; d=json.load(sys.stdin); print([(g["index"], g["node"], g["temp"], g.get("power")) for g in d["hardware"]["gpus"]])'
 ```
 
 Report back to the user with:
 - OpenAI API endpoint (`http://<rank0-ip>:8888/v1`), model name, and encoding (`1214`)
-- Web UI URL (`http://<rank0-ip>:5599/`)
-- Cluster `session store` GiB/rank, `MemAvailable` per node, and `0 restarts` status
+- Web UI URL (`http://<rank0-ip>:8000/`) and verified 4-node GPU temperatures
+- Cluster `session store` GiB/rank, `128 GiB/node` (`512 GiB`) NVMe KV pool notice, `MemAvailable` per node, and `0 restarts` status
 - Verified streaming latency/speed and `1214` boundary guard result

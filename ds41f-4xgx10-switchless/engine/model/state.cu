@@ -487,9 +487,9 @@ void Model::Impl::state_unspill(int h) {
   const double t1 = wall_s();
   size_t got = 0;
   std::vector<size_t> back;  // the file offsets of the blocks that came back
-  const auto read = [&](uint8_t* dst, size_t bytes, size_t off) {
-    s.disk->read(dst, bytes, off, st);
-    sum_block(dst, bytes, s.disk->sum(off, true), st);
+  std::vector<SpillFile::ReadReq> reqs;
+  const auto enqueue_read = [&](uint8_t* dst, size_t bytes, size_t off) {
+    reqs.push_back(SpillFile::ReadReq{dst, bytes, off});
     back.push_back(off);
     got += Pool::round(bytes);
   };
@@ -497,20 +497,32 @@ void Model::Impl::state_unspill(int h) {
   for (size_t i = 0; i < ss.dpages.size(); ++i) {
     uint8_t* p = store_alloc(h, kPageBytes);
     if (!p) break;
-    read(p, kPageBytes, ss.dpages[i]);
+    enqueue_read(p, kPageBytes, ss.dpages[i]);
     ss.pages.push_back(p);
   }
   ss.saved = std::min(ss.saved, (int)ss.pages.size() * kPagePos);
   if (ss.dend != Pool::kNone && ss.end_pos <= ss.saved)
-    if ((ss.end = store_alloc(h, end_bytes(sp)))) read(ss.end, end_bytes(sp), ss.dend);
+    if ((ss.end = store_alloc(h, end_bytes(sp)))) enqueue_read(ss.end, end_bytes(sp), ss.dend);
   if (!ss.end) ss.end_pos = -1;
   for (auto i = ss.dsnaps.rbegin(); i != ss.dsnaps.rend(); ++i) {
     uint8_t* b = store_alloc(h, snap_bytes(sp));
     if (!b) break;
-    read(b, snap_bytes(sp), i->second);
+    enqueue_read(b, snap_bytes(sp), i->second);
     ss.snaps.emplace(i->first, b);
   }
   s.pinned.pop_back();
+  struct ReadSumCtx {
+    SpillFile* disk;
+    const SpillFile::ReadReq* reqs;
+    cudaStream_t st;
+  } rctx{s.disk.get(), reqs.data(), st};
+  s.disk->read_batch(
+      reqs.data(), reqs.size(), st,
+      [](void* p, size_t i) {
+        auto* c = static_cast<ReadSumCtx*>(p);
+        sum_block(c->reqs[i].dst, c->reqs[i].bytes, c->disk->sum(c->reqs[i].off, true), c->st);
+      },
+      &rctx);
   CUDA_CHECK(cudaStreamSynchronize(st));
   const double t2 = wall_s();
   size_t bad = 0;
@@ -525,9 +537,9 @@ void Model::Impl::state_unspill(int h) {
   disk_release(s, ss, sp);
   ss.disk = false;
   if (rank == 0)
-    std::printf("state: session %d back from disk: %.1f MiB in %.1f ms (%.2f GB/s; %.1f ms waiting for its writes; "
+    std::printf("state: session %d back from disk: %.1f MiB in %.1f ms (%.2f GB/s%s; %.1f ms waiting for its writes; "
                 "%zu blocks checked, %016llx)\n", h, got / 1048576.0, 1e3 * (t2 - t0), got / std::max(1e-9, t2 - t1) / 1e9,
-                1e3 * (t1 - t0), back.size(), (unsigned long long)fp);
+                s.disk->using_uring() ? ", io_uring" : "", 1e3 * (t1 - t0), back.size(), (unsigned long long)fp);
 }
 
 namespace {

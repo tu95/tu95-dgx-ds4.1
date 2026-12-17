@@ -37,10 +37,10 @@ inline constexpr size_t kMaxMonitorToolCalls = 32;
 struct ClusterInfo {
     std::string engine_name = "tu95-dgx-ds4.1";
     std::string model_name = "deepseek-v4.1-flash";
-    std::string version = "0.1.0-cpp";
+    std::string version = "v3.2.0";
     std::string commit;
     std::string gpu_name = "4× NVIDIA GB10 (SM121)";
-    std::string cuda_version = "13.0";
+    std::string cuda_version = "13.5";
     std::string driver_version = "GB10-Switchless";
     std::string interconnect = "200G Ring";
     std::string kv_dtype = "fp8";
@@ -102,6 +102,25 @@ struct GpuMemSample {
     uint64_t mem_total = 0;
     uint64_t weights_bytes = 0;
     uint64_t kv_bytes = 0;
+};
+
+struct ClusterNode {
+    int index = 0;
+    std::string name;
+    std::string ssh_target;
+    bool is_local = false;
+};
+
+struct NodeGpuSample {
+    double util_pct = 0.0;
+    double temp_c = 0.0;
+    double power_w = 0.0;
+    double power_limit_w = 0.0;
+    int sm_mhz = 0;
+    uint64_t mem_used = 0;
+    uint64_t mem_total = 0;
+    bool has_nvidia_smi = false;
+    bool online = false;
 };
 
 using GpuMemProbeFn = std::function<GpuMemSample()>;
@@ -173,6 +192,12 @@ public:
 
     // Optional log files to tail in sidecar mode (safe rotation + bounded reads).
     void set_log_tail_paths(std::string rank_log, std::string front_log);
+
+    // Optional multi-node cluster fleet configuration (e.g. ~/dsgb10/fleet.conf) for
+    // live per-node GPU temperature / utilization / power / memory telemetry.
+    void set_fleet_nodes(std::vector<ClusterNode> nodes);
+    void update_node_gpu_sample(int node_idx, const NodeGpuSample& sample);
+    static std::vector<ClusterNode> parse_fleet_conf(const std::string& path);
 
     // Start/stop 250ms background sampler (updates rolling 60s sparklines & HW stats).
     void start_sampler();
@@ -343,7 +368,28 @@ private:
         std::string partial;
     };
 
+    struct NodeGpuState {
+        int index = 0;
+        std::string name;
+        std::string ssh_target;
+        bool is_local = false;
+        double util_pct = 0.0;
+        double temp_c = 0.0;
+        double power_w = 0.0;
+        double power_limit_w = 0.0;
+        int sm_mhz = 0;
+        uint64_t mem_used = 0;
+        uint64_t mem_total = 0;
+        bool has_nvidia_smi = false;
+        bool online = false;
+        std::deque<double> hist_util;
+        std::deque<double> hist_temp;
+        std::deque<double> hist_power;
+    };
+
     void sampler_loop();
+    void cluster_probe_loop();
+    static NodeGpuSample probe_node_gpu(const ClusterNode& node);
     void poll_log_tail(TailState& ts);
     void parse_engine_log_line(const std::string& line);
     void probe_static_hardware();
@@ -394,11 +440,16 @@ private:
     BestRecord best_prefill_;
 
     // Upstream sidecar metrics fallback
+    bool has_direct_slot_hooks_ = false;
     bool has_upstream_metrics_ = false;
     int32_t upstream_running_ = 0;
     int32_t upstream_waiting_ = 0;
     uint64_t prev_up_gen_ = 0;
+    uint64_t prev_up_prompt_ = 0;
+    std::chrono::steady_clock::time_point prev_up_scrape_ts_{};
     double upstream_live_tok_s_ = 0.0;
+    int32_t last_plan_reused_ = 0;
+    uint64_t last_plan_req_id_ = 0;
 
     // Hardware & 60s rolling sparklines
     std::string cpu_name_;
@@ -421,6 +472,7 @@ private:
     std::deque<double> hist_gpu_util_;
     std::deque<double> hist_gpu_temp_;
     std::deque<double> hist_disk_read_;
+    std::vector<NodeGpuState> cluster_nodes_;
 
     // Logs (separate mutex)
     mutable std::mutex log_mu_;
@@ -437,9 +489,10 @@ private:
     std::condition_variable state_cv_;
     uint64_t state_seq_ = 0;
 
-    // Background sampler thread
+    // Background sampler & cluster hardware probe threads
     std::atomic<bool> sampler_stop_{false};
     std::thread sampler_thread_;
+    std::thread cluster_probe_thread_;
     TailState rank_tail_;
     TailState front_tail_;
     std::mutex tail_cfg_mu_;

@@ -508,7 +508,7 @@ struct Flight {
 // b's drafts and steps added to a's (a request's decode slices)
 void add(DecodeEnd& a, const DecodeEnd& b) {
   a.vsteps += b.vsteps, a.verified += b.verified, a.accepted += b.accepted;
-  for (int r = 0; r <= model::ops::kDrafts; ++r) a.rows_hist[r] += b.rows_hist[r];
+  for (int r = 0; r < model::kDecodeRows; ++r) a.rows_hist[r] += b.rows_hist[r];
   for (int r = 0; r <= model::kMaxRows; ++r) a.gpu_ms[r] += b.gpu_ms[r], a.gpu_n[r] += b.gpu_n[r];
   if (b.gate_n) {
     a.gate_min = a.gate_n ? std::min(a.gate_min, b.gate_min) : b.gate_min;
@@ -826,19 +826,53 @@ class Server {
     forget_evicted();  // dropped from the disk tier to make room
   }
   // A request's session (or a fork's base) that was spilled comes back to the store before its plan
-  // sees it. The slots' sessions stay where they are (every command pins them).
-  void unspill(const fe::SubmitHeader& h) {
-    Session* x = find(h.session_id);
+  // sees it. MFlashKV-inspired partial unspill (DSGB10_PARTIAL_UNSPILL=1, default): inspect the common
+  // prefix before touching SSD — skip disk reads completely on cold starts, and trim discarded tail pages
+  // on disk before reading when continuing an own session from an earlier snapshot.
+  void unspill(const fe::SubmitHeader& h, const std::vector<int32_t>& prompt) {
+    Session* S = find(h.session_id);
+    Session* x = S;
     uint64_t id = h.session_id;
     if (!x && h.base_session_id) x = find(h.base_session_id), id = h.base_session_id;
     if (!x) return;
     const model::Model::StateInfo si = m_.state_info(x->h);
     if (!si.on_disk) return;
+    static const bool partial_on = [] {
+      const char* e = std::getenv("DSGB10_PARTIAL_UNSPILL");
+      return !e || !*e || std::atoi(e) != 0;
+    }();
+    size_t read_bytes = si.disk_bytes;
+    if (partial_on) {
+      const int n = (int)prompt.size();
+      const int p = std::min(lcp(x->hist, prompt), std::max(0, n - 1));
+      const Plan pre_pl = choose(*x, false, p, n);
+      if (pre_pl.how == kCold) {
+        if (x == S) {
+          state({{kStDrop, x->h, 0, 0}});
+          x->pe_snap = -1;
+          x->enc_snaps.clear();
+        }
+        std::printf("serve: session %016llx cold-skip disk unspill (%.1f MiB skipped, common prefix %d)\n",
+                    (unsigned long long)id, si.disk_bytes / 1048576.0, p);
+        return;
+      }
+      if (x == S && pre_pl.how == kSnap) {
+        const int drop_at = std::max(pre_pl.q, pre_pl.snap);
+        if (drop_at < si.saved || si.end_pos > drop_at) {
+          state({{kStDrop, x->h, drop_at, 0}});
+          const model::Model::StateInfo si2 = m_.state_info(x->h);
+          read_bytes = si2.disk_bytes;
+          std::printf("serve: session %016llx partial unspill <= %d of %zu positions (%.1f -> %.1f MiB)\n",
+                      (unsigned long long)id, drop_at, x->hist.size(), si.disk_bytes / 1048576.0,
+                      read_bytes / 1048576.0);
+        }
+      }
+    }
     const double t0 = now_s();
     state({{kStUnspill, x->h, 0, 0}});
     m_.drain();
     std::printf("serve: session %016llx back from disk: %.1f MiB, %zu positions, in %.1f ms\n", (unsigned long long)id,
-                si.disk_bytes / 1048576.0, x->hist.size(), 1e3 * (now_s() - t0));
+                read_bytes / 1048576.0, x->hist.size(), 1e3 * (now_s() - t0));
     forget_evicted();
   }
 
@@ -1038,7 +1072,7 @@ class Server {
     Turn resumed;
     Turn& tu = resume ? resumed : f.tu;  // the log splits a request's first run
     forget_evicted();
-    unspill(h);
+    unspill(h, prompt);
 
     // ---- the slot, where the state comes from, and from which position on it is computed
     Session* S = find(h.session_id);
@@ -1676,8 +1710,14 @@ class Server {
     const model::Model::StateInfo si = S ? m_.state_info(S->h) : model::Model::StateInfo{};
     const DecodeEnd* de = &f.de;
     if (de->vsteps) {
-      char h67[48] = "";  // blk7: only with longer blocks, so the default log line is the old one
-      if (dspark::draft_rows() > dspark::kDraftModel || dspark::draft_rows_batch() > dspark::kDraftModel)
+      char h67[128] = "";  // blk7 + PLD: extra bins only when present
+      int pld_sum = 0;
+      for (int r = 8; r < model::kDecodeRows; ++r) pld_sum += de->rows_hist[r];
+      if (pld_sum > 0)
+        std::snprintf(h67, sizeof h67, " 6..7: %d %d; 8..15: %d %d %d %d %d %d %d %d;",
+                      de->rows_hist[6], de->rows_hist[7], de->rows_hist[8], de->rows_hist[9], de->rows_hist[10],
+                      de->rows_hist[11], de->rows_hist[12], de->rows_hist[13], de->rows_hist[14], de->rows_hist[15]);
+      else if (dspark::draft_rows() > dspark::kDraftModel || dspark::draft_rows_batch() > dspark::kDraftModel)
         std::snprintf(h67, sizeof h67, " 6..7: %d %d;", de->rows_hist[6], de->rows_hist[7]);
       std::printf("serve: req %llu drafts: %d verify steps, %.2f drafts verified and %.2f accepted per step, "
                   "steps verifying 0..5: %d %d %d %d %d %d;%s gate %.3f (%.3f-%.3f); GPU ms by rows:",
@@ -1686,7 +1726,7 @@ class Server {
                   de->rows_hist[3], de->rows_hist[4], de->rows_hist[5], h67,
                   de->gate_sum / std::max(1, de->gate_n),
                   de->gate_min, de->gate_max);
-      for (int r = 1; r <= model::ops::kDrafts + 1; ++r)
+      for (int r = 1; r <= model::kDecodeRows; ++r)
         if (de->gpu_n[r]) std::printf(" %d: %.2f (%d)", r, de->gpu_ms[r] / de->gpu_n[r], de->gpu_n[r]);
       std::printf("\n");
     }

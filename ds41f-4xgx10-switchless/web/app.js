@@ -205,34 +205,79 @@ function drawHero(live, hist, reqs, best, slots, total) {
     bp ? BTI18N.t('hero.bestPrefillTitle', { rate: fmt(bp.tok_s), id: bp.id, tokens: fmt(bp.read_tokens) }) : ""].filter(Boolean).join("\n");
 }
 
-/* ---- pure GPU unified-memory hero card (replaces Basalt CPU/GPU offload expert map) ---- */
+/* ---- pure GPU unified-memory hero card (single-node or multi-node cluster with per-node temps) ---- */
+function tempTone(t) {
+  if (!num(t) || t <= 0) return "";
+  if (t >= 85) return " err";
+  if (t >= 75) return " warn";
+  if (t >= 65) return " hot";
+  return "";
+}
 function drawGpuHero(hw, st, eng, totals) {
   const el = $("#gpu-hero");
   if (!el) return;
-  const g = (hw.gpus || [])[0] || {};
-  const gname = shortGpu(((st.gpus || [])[0] || {}).name) || "GPU";
-  const sm = num(g.sm_clock) && g.sm_clock > 0 ? `${fmt(g.sm_clock)} MHz` : "";
-  const tp = num(g.temp) && g.temp > 0 ? `${g.temp.toFixed(1)} °C` : "";
-  const util = num(g.util) ? `${Math.round(g.util)}%` : "0%";
-  const meta = [sm, tp].filter(Boolean).join(" · ");
-  const memUsed = g.mem_used || 0, memTotal = g.mem_total || 1;
+  const G = hw.gpus || [];
+  const g0 = G[0] || {};
+  const multi = G.length > 1;
+  const stNames = Object.fromEntries((st.gpus || []).map(x => [x.index, shortGpu(x.name)]));
+  const gname = multi ? `${G.length}× GB10` : (stNames[g0.index] || "GPU");
+
+  // Aggregate memory across all nodes when multi-node, else single node
+  const memUsed = multi ? G.reduce((s, x) => s + (x.mem_used || 0), 0) : (g0.mem_used || 0);
+  const memTotal = multi ? (G.reduce((s, x) => s + (x.mem_total || 0), 0) || 1) : (g0.mem_total || 1);
   const freeB = Math.max(0, memTotal - memUsed);
-  const v = g.vram_parts;
-  const memBar = v ? labelledBar([
-    [BTI18N.t('gpu.weights'), "var(--t-vram)", v.experts || 0],
-    [BTI18N.t('gpu.kvCache'), "var(--t-peer)", v.kv || 0],
-    [BTI18N.t('gpu.workspace'), "var(--fg-3)", v.other || 0],
+  const hasParts = multi ? G.every(x => x.vram_parts) : !!g0.vram_parts;
+  const sumPart = k => G.reduce((s, x) => s + ((x.vram_parts || {})[k] || 0), 0);
+  const memBar = hasParts ? labelledBar([
+    [BTI18N.t('gpu.weights'), "var(--t-vram)", multi ? sumPart("experts") : (g0.vram_parts.experts || 0)],
+    [BTI18N.t('gpu.kvCache'), "var(--t-peer)", multi ? sumPart("kv") : (g0.vram_parts.kv || 0)],
+    [BTI18N.t('gpu.workspace'), "var(--fg-3)", multi ? sumPart("other") : (g0.vram_parts.other || 0)],
     [BTI18N.t('gpu.free'), "var(--basalt-800)", freeB],
   ], memTotal, 420) : bar(memUsed / memTotal);
+
+  let meta = "";
+  let midHtml = "";
+  if (multi) {
+    const temps = G.map(x => x.temp).filter(t => num(t) && t > 0);
+    const tMeta = temps.length
+      ? (Math.round(Math.min(...temps)) === Math.round(Math.max(...temps))
+        ? `${Math.round(Math.max(...temps))} °C`
+        : `${Math.round(Math.min(...temps))}–${Math.round(Math.max(...temps))} °C`)
+      : "";
+    const pSum = G.reduce((s, x) => s + (num(x.power) && x.power > 0 ? x.power : 0), 0);
+    const pMeta = pSum > 0 ? `${Math.round(pSum)} W` : "";
+    meta = [tMeta, pMeta].filter(Boolean).join(" · ");
+    midHtml = `<div class="gh-nodes">${G.map(x => {
+      const nName = x.node || `R${x.index}`;
+      const hasT = num(x.temp) && x.temp > 0;
+      const tStr = hasT ? `${Math.round(x.temp)}°C` : "-";
+      const uStr = num(x.util) ? `${Math.round(x.util)}%` : "-";
+      const pStr = num(x.power) && x.power > 0 ? `${x.power.toFixed(0)}W` : "";
+      const tone = tempTone(x.temp);
+      const frac = hasT ? clamp((x.temp - 20) / 70, 0.04, 1) : 0;
+      return `<div class="gh-nd${tone}" title="${esc(`Rank ${x.index} · ${nName}${hasT ? ` · ${x.temp.toFixed(1)} °C` : ""}${pStr ? ` · ${x.power.toFixed(1)} W` : ""}${num(x.sm_clock) && x.sm_clock > 0 ? ` · ${fmt(x.sm_clock)} MHz` : ""}`)}">`
+        + `<div class="gh-nd-top"><span class="gh-nd-n">R${x.index} ${esc(nName)}</span><b class="gh-nd-t${tone}">${tStr}</b></div>`
+        + `<div class="gh-nd-sub"><span>${uStr}${pStr ? ` · ${pStr}` : ""}</span><span>${num(x.mem_used) && x.mem_used > 0 ? `${gib(x.mem_used)}G` : ""}</span></div>`
+        + `<div class="bar4"><i class="${tone.trim()}" style="width:${(frac * 100).toFixed(1)}%"></i></div>`
+        + `</div>`;
+    }).join("")}</div>`;
+  } else {
+    const sm = num(g0.sm_clock) && g0.sm_clock > 0 ? `${fmt(g0.sm_clock)} MHz` : "";
+    const tp = num(g0.temp) && g0.temp > 0 ? `${g0.temp.toFixed(1)} °C` : "";
+    const util = num(g0.util) ? `${Math.round(g0.util)}%` : "0%";
+    meta = [sm, tp].filter(Boolean).join(" · ");
+    midHtml = `<div class="gh-gauges">`
+      + `<div class="gh-g"><div><span>${esc(BTI18N.t('hardware.load'))}</span><b>${util}</b></div>${bar((g0.util || 0) / 100)}</div>`
+      + `<div class="gh-g"><div><span>${esc(BTI18N.t('hardware.temp'))}</span><b>${tp || "-"}</b></div>${bar(clamp(((g0.temp || 0) - 20) / 70, 0, 1))}</div>`
+      + `</div>`;
+  }
+
   const slotsStr = `${eng.max_slots || 16} × ${kc(eng.max_context || 1048576)}`;
   const prec = `${String(eng.dense_dtype || "NVFP4").toUpperCase()} · ${String(eng.kv_dtype || "fp8").toUpperCase()} KV`;
   const hitPct = totals && totals.prompt > 0 ? `${Math.round((totals.reused || 0) / totals.prompt * 100)}%` : "-";
   html(el, `<div class="gh-head"><div class="k">${esc(BTI18N.t('gpu.unifiedTitle'))} <span>${esc(gname)}</span></div><div class="gh-meta">${esc(meta)}</div></div>`
     + `<div class="gh-mem"><div class="gh-mem-top"><span>${esc(BTI18N.t('gpu.vram'))}</span><b>${gib(memUsed)} <span class="u">/ ${gib(memTotal)} GiB</span></b></div>${memBar}</div>`
-    + `<div class="gh-gauges">`
-    + `<div class="gh-g"><div><span>${esc(BTI18N.t('hardware.load'))}</span><b>${util}</b></div>${bar((g.util || 0) / 100)}</div>`
-    + `<div class="gh-g"><div><span>${esc(BTI18N.t('hardware.temp'))}</span><b>${tp || "-"}</b></div>${bar(clamp(((g.temp || 0) - 20) / 70, 0, 1))}</div>`
-    + `</div>`
+    + midHtml
     + cells([
       [esc(BTI18N.t('gpu.slots')), esc(slotsStr)],
       [esc(BTI18N.t('gpu.dflash')), eng.dspark ? "DSpark" : (eng.dflash2 ? "Speculative" : esc(BTI18N.t('gpu.off')))],
@@ -607,26 +652,71 @@ function drawHw(hw, st, hist, eng) {
     html($("#p-hw"), `<div class="empty">${esc(BTI18N.t('hardware.noGpuReadings'))}</div>`);
     return;
   }
-  const g = G[0], h = H[g.index] || {};
-  const title = `GPU ${g.index} · ${named[g.index] || "GPU"}`;
-  const hasPower = num(g.power) && g.power > 0;
-  const charts = hasPower
-    ? `<div class="gch3">${sbLoad(tail(h.util), g.util)}${sbPower(tail(h.power), g.power, g.power_limit)}${sbTemp(tail(h.temp), g.temp)}</div>`
-    : `<div class="gch2">${sbLoad(tail(h.util), g.util)}${sbTemp(tail(h.temp), g.temp)}</div>`;
   const slotsStr = `${eng.max_slots || 16} × ${kc(eng.max_context || 1048576)}`;
   const prec = `${String(eng.dense_dtype || "NVFP4").toUpperCase()} · ${String(eng.kv_dtype || "fp8").toUpperCase()} KV`;
-  const detail = cells([
-    when(g.sm_clock, [esc(BTI18N.t('hardware.smClock')), `${fmt(g.sm_clock)} <span class="u">MHz</span>`]),
+
+  if (G.length === 1) {
+    const g = G[0], h = H[g.index] || {};
+    const title = `GPU ${g.index} · ${named[g.index] || "GPU"}`;
+    const hasPower = num(g.power) && g.power > 0;
+    const charts = hasPower
+      ? `<div class="gch3">${sbLoad(tail(h.util), g.util)}${sbPower(tail(h.power), g.power, g.power_limit)}${sbTemp(tail(h.temp), g.temp)}</div>`
+      : `<div class="gch2">${sbLoad(tail(h.util), g.util)}${sbTemp(tail(h.temp), g.temp)}</div>`;
+    const detail = cells([
+      when(g.sm_clock, [esc(BTI18N.t('hardware.smClock')), `${fmt(g.sm_clock)} <span class="u">MHz</span>`]),
+      [esc(BTI18N.t('hardware.driver')), st.driver ? `${esc(st.driver)} <span class="u">CUDA ${esc(st.cuda || "-")}</span>` : "-"],
+      [esc(BTI18N.t('gpu.slots')), esc(slotsStr)],
+      [esc(BTI18N.t('gpu.precision')), esc(prec)],
+      [esc(BTI18N.t('hardware.uptime')), esc(uptime())],
+      eng.version ? [esc(eng.name || "tu95-dgx-ds4.1"), `${esc(eng.version)}${eng.commit ? ` <span class="u">${esc(eng.commit)}</span>` : ""}`] : null,
+    ]);
+    html($("#p-hw"), `<div class="hw-gpu-only"><div class="gpu one"><div class="gh"><span class="gn">${esc(title)}</span><span class="gm">${gpuMeta(g)}</span></div>`
+      + charts
+      + `<section class="vb"><h4>${esc(BTI18N.t('gpu.vram'))} <span>${gib(g.mem_used)} / ${gib(g.mem_total)} GiB</span></h4>${vramSplit(g, 1100)}</section>`
+      + detail + `</div></div>`);
+    return;
+  }
+
+  // Multi-node cluster view: summary strip + per-node GPU cards (each with live temp/load/power sparklines & memory)
+  const temps = G.map(x => x.temp).filter(t => num(t) && t > 0);
+  const tempSum = temps.length
+    ? `${Math.round(Math.min(...temps))}–${Math.round(Math.max(...temps))} <span class="u">°C (avg ${(temps.reduce((a, b) => a + b, 0) / temps.length).toFixed(1)})</span>`
+    : "-";
+  const pwrTotal = G.reduce((s, x) => s + (num(x.power) && x.power > 0 ? x.power : 0), 0);
+  const memUsed = G.reduce((s, x) => s + (x.mem_used || 0), 0);
+  const memTotal = G.reduce((s, x) => s + (x.mem_total || 0), 0);
+  const summary = cells([
+    [esc(BTI18N.t('hardware.temp')), tempSum],
+    [esc(BTI18N.t('hardware.power')), pwrTotal > 0 ? `${pwrTotal.toFixed(1)} <span class="u">W</span>` : "-"],
+    [esc(BTI18N.t('gpu.vram')), `${gib(memUsed)} <span class="u">/ ${gib(memTotal)} GiB</span>`],
     [esc(BTI18N.t('hardware.driver')), st.driver ? `${esc(st.driver)} <span class="u">CUDA ${esc(st.cuda || "-")}</span>` : "-"],
     [esc(BTI18N.t('gpu.slots')), esc(slotsStr)],
-    [esc(BTI18N.t('gpu.precision')), esc(prec)],
+    eng.interconnect ? ["Ring", esc(eng.interconnect)] : [esc(BTI18N.t('gpu.precision')), esc(prec)],
     [esc(BTI18N.t('hardware.uptime')), esc(uptime())],
     eng.version ? [esc(eng.name || "tu95-dgx-ds4.1"), `${esc(eng.version)}${eng.commit ? ` <span class="u">${esc(eng.commit)}</span>` : ""}`] : null,
   ]);
-  html($("#p-hw"), `<div class="hw-gpu-only"><div class="gpu one"><div class="gh"><span class="gn">${esc(title)}</span><span class="gm">${gpuMeta(g)}</span></div>`
-    + charts
-    + `<section class="vb"><h4>${esc(BTI18N.t('gpu.vram'))} <span>${gib(g.mem_used)} / ${gib(g.mem_total)} GiB</span></h4>${vramSplit(g, 1100)}</section>`
-    + detail + `</div></div>`);
+
+  const cards = G.map(g => {
+    const h = H[g.index] || {};
+    const title = `Rank ${g.index} · ${g.node || named[g.index] || `GPU ${g.index}`}`;
+    const hasT = num(g.temp) && g.temp > 0;
+    const hasP = num(g.power) && g.power > 0;
+    const tone = tempTone(g.temp);
+    const metaParts = [
+      hasT ? `<b class="nd-t${tone}">${g.temp.toFixed(0)} °C</b>` : `<span class="dim">- °C</span>`,
+      hasP ? `${g.power.toFixed(1)} W` : "",
+      num(g.sm_clock) && g.sm_clock > 0 ? `${fmt(g.sm_clock)} MHz` : "",
+    ].filter(Boolean).join(" · ");
+    const charts = hasP
+      ? `<div class="gch3">${sbLoad(tail(h.util), g.util)}${sbPower(tail(h.power), g.power, g.power_limit)}${sbTemp(tail(h.temp), g.temp)}</div>`
+      : `<div class="gch2">${sbLoad(tail(h.util), g.util)}${sbTemp(tail(h.temp), g.temp)}</div>`;
+    return `<article class="gpu node-card"><div class="gh"><span class="gn">${esc(title)}</span><span class="gm">${metaParts}</span></div>`
+      + charts
+      + `<section class="vb"><h4>${esc(BTI18N.t('gpu.vram'))} <span>${gib(g.mem_used)} / ${gib(g.mem_total)} GiB</span></h4>${vramSplit(g, 520)}</section>`
+      + `</article>`;
+  }).join("");
+
+  html($("#p-hw"), `<div class="hw-gpu-only hw-multi">${summary}<div class="hw-nodes">${cards}</div></div>`);
 }
 
 /* ---- several models: the picker names the model and choosing an unloaded one loads it; Unload beside the name ---- */

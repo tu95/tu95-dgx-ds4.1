@@ -2501,7 +2501,11 @@ void launch_down(const Params& p, const MoeCfg& cfg, cudaStream_t st) {
           launch_down_custom<4, 1, false>(p, cfg, st);
           return;
         } else if constexpr (W == 16 && R == 4) {
-          if (p.M <= 4) { launch_down_custom<8, 4, true>(p, cfg, st); return; }
+          static const int dn_max_m = [] {
+            const char* e = std::getenv("DSGB10_MOE_DN_M");
+            return (e && *e) ? std::atoi(e) : 4;
+          }();
+          if (p.M <= dn_max_m) { launch_down_custom<8, 4, true>(p, cfg, st); return; }
         }
       }
     }

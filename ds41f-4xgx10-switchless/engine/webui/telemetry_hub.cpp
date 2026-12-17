@@ -12,8 +12,11 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
+#include <future>
 
 #ifdef __APPLE__
 #include <mach/mach.h>
@@ -321,6 +324,17 @@ TelemetryHub::TelemetryHub(ClusterInfo info)
     }
     probe_static_hardware();
     last_sys_ = read_sys_sample();
+    // Default single local node entry until set_fleet_nodes() configures a multi-node cluster.
+    NodeGpuState local_node;
+    local_node.index = 0;
+    local_node.name = info_.gpu_name;
+    local_node.is_local = true;
+    local_node.temp_c = last_sys_.gpu_temp_c;
+    local_node.sm_mhz = last_sys_.gpu_sm_mhz;
+    local_node.mem_total = last_sys_.ram_total;
+    local_node.mem_used = last_sys_.ram_used;
+    local_node.online = true;
+    cluster_nodes_.push_back(std::move(local_node));
 }
 
 TelemetryHub::~TelemetryHub() {
@@ -342,6 +356,340 @@ void TelemetryHub::set_log_tail_paths(std::string rank_log, std::string front_lo
     std::lock_guard<std::mutex> lk(tail_cfg_mu_);
     rank_tail_ = TailState{std::move(rank_log), "eng", 0, 0, ""};
     front_tail_ = TailState{std::move(front_log), "srv", 0, 0, ""};
+}
+
+namespace {
+
+bool is_safe_ssh_token(const std::string& s) {
+    if (s.empty() || s.size() > 128) return false;
+    if (s[0] == '-') return false;
+    for (unsigned char c : s) {
+        if (!(std::isalnum(c) || c == '.' || c == '_' || c == '-' || c == ':' || c == '@')) return false;
+    }
+    return true;
+}
+
+std::string run_exec_capture(const std::vector<std::string>& args, int timeout_ms) {
+#ifdef __APPLE__
+    (void)args;
+    (void)timeout_ms;
+    return "";
+#else
+    if (args.empty()) return "";
+    int pipefd[2];
+    if (::pipe(pipefd) != 0) return "";
+    pid_t pid = ::fork();
+    if (pid < 0) {
+        ::close(pipefd[0]);
+        ::close(pipefd[1]);
+        return "";
+    }
+    if (pid == 0) {
+        ::close(pipefd[0]);
+        int devnull = ::open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            ::dup2(devnull, STDIN_FILENO);
+            ::dup2(devnull, STDERR_FILENO);
+            ::close(devnull);
+        }
+        ::dup2(pipefd[1], STDOUT_FILENO);
+        ::close(pipefd[1]);
+        std::vector<char*> argv;
+        argv.reserve(args.size() + 1);
+        for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+        argv.push_back(nullptr);
+        ::execvp(argv[0], argv.data());
+        ::_exit(127);
+    }
+    ::close(pipefd[1]);
+    int flags = ::fcntl(pipefd[0], F_GETFL, 0);
+    if (flags >= 0) ::fcntl(pipefd[0], F_SETFL, flags | O_NONBLOCK);
+
+    std::string out;
+    out.reserve(512);
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(100, timeout_ms));
+    bool timed_out = false;
+    char buf[512];
+    for (;;) {
+        auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            timed_out = true;
+            break;
+        }
+        int rem_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+        struct pollfd pfd{pipefd[0], POLLIN, 0};
+        int pr = ::poll(&pfd, 1, std::max(1, rem_ms));
+        if (pr <= 0) {
+            if (pr == 0) timed_out = true;
+            break;
+        }
+        ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
+        if (n > 0) {
+            if (out.size() < 4096) out.append(buf, static_cast<size_t>(n));
+        } else if (n == 0) {
+            break;
+        } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            break;
+        }
+    }
+    ::close(pipefd[0]);
+    if (timed_out) {
+        ::kill(pid, SIGKILL);
+    }
+    int status = 0;
+    ::waitpid(pid, &status, 0);
+    return timed_out ? "" : out;
+#endif
+}
+
+bool parse_double_field(const std::string& raw, double& out) {
+    std::string s = strip_ws(raw);
+    if (s.empty() || s.find("N/A") != std::string::npos || s.find("Not Supported") != std::string::npos) return false;
+    char* end = nullptr;
+    double v = std::strtod(s.c_str(), &end);
+    if (end == s.c_str() || !std::isfinite(v)) return false;
+    out = v;
+    return true;
+}
+
+void parse_node_probe_output(const std::string& text, NodeGpuSample& out) {
+    std::istringstream iss(text);
+    std::string line;
+    uint64_t mem_total = 0, mem_avail = 0, mem_free = 0, cached = 0, buffers = 0;
+    while (std::getline(iss, line)) {
+        std::string s = strip_ws(line);
+        if (s.empty()) continue;
+        if (s.rfind("MEM ", 0) == 0) {
+            std::istringstream ms(s.substr(4));
+            std::string key;
+            uint64_t kb = 0;
+            if (ms >> key >> kb) {
+                uint64_t bytes = kb * 1024ULL;
+                if (key == "MemTotal:") mem_total = bytes;
+                else if (key == "MemAvailable:") mem_avail = bytes;
+                else if (key == "MemFree:") mem_free = bytes;
+                else if (key == "Cached:") cached = bytes;
+                else if (key == "Buffers:") buffers = bytes;
+            }
+            continue;
+        }
+        // Expected CSV from nvidia-smi: util, temp, power_draw, power_limit, sm_clock
+        if (!out.has_nvidia_smi && s.find(',') != std::string::npos) {
+            std::vector<std::string> cols;
+            size_t p = 0;
+            while (p <= s.size()) {
+                size_t c = s.find(',', p);
+                cols.push_back(c == std::string::npos ? s.substr(p) : s.substr(p, c - p));
+                if (c == std::string::npos) break;
+                p = c + 1;
+            }
+            if (cols.size() >= 2) {
+                double u = 0.0, t = 0.0, pw = 0.0, pl = 0.0, sm = 0.0;
+                bool ok_u = parse_double_field(cols[0], u);
+                bool ok_t = parse_double_field(cols[1], t);
+                if (ok_u || ok_t) {
+                    if (ok_u) out.util_pct = std::clamp(u, 0.0, 100.0);
+                    if (ok_t) out.temp_c = t;
+                    if (cols.size() >= 3 && parse_double_field(cols[2], pw)) out.power_w = std::max(0.0, pw);
+                    if (cols.size() >= 4 && parse_double_field(cols[3], pl)) out.power_limit_w = std::max(0.0, pl);
+                    if (cols.size() >= 5 && parse_double_field(cols[4], sm)) out.sm_mhz = std::max(0, static_cast<int>(std::llround(sm)));
+                    out.has_nvidia_smi = true;
+                    out.online = true;
+                }
+            }
+        }
+    }
+    if (mem_total > 0) {
+        out.mem_total = mem_total;
+        uint64_t avail = mem_avail > 0 ? mem_avail : (mem_free + cached + buffers);
+        out.mem_used = (mem_total > avail) ? (mem_total - avail) : 0;
+        out.online = true;
+    }
+}
+
+}  // namespace
+
+std::vector<ClusterNode> TelemetryHub::parse_fleet_conf(const std::string& path) {
+    std::ifstream f(path);
+    if (!f) return {};
+    std::map<int, std::string> names, sshs, hosts;
+    std::string line;
+    while (std::getline(f, line)) {
+        auto hash = line.find('#');
+        if (hash != std::string::npos) line.resize(hash);
+        std::string s = strip_ws(line);
+        if (s.empty()) continue;
+        auto eq = s.find('=');
+        if (eq == std::string::npos) continue;
+        std::string key = strip_ws(s.substr(0, eq));
+        std::string val = strip_ws(s.substr(eq + 1));
+        if (val.size() >= 2 && ((val.front() == '"' && val.back() == '"') || (val.front() == '\'' && val.back() == '\''))) {
+            val = val.substr(1, val.size() - 2);
+        }
+        val = strip_ws(val);
+        if (key.rfind("RANK", 0) != 0) continue;
+        auto us = key.find('_');
+        if (us == std::string::npos || us <= 4) continue;
+        int idx = -1;
+        try {
+            idx = std::stoi(key.substr(4, us - 4));
+        } catch (...) {
+            continue;
+        }
+        if (idx < 0 || idx >= 16) continue;
+        std::string suffix = key.substr(us + 1);
+        if (suffix == "NAME") names[idx] = val;
+        else if (suffix == "SSH") sshs[idx] = val;
+        else if (suffix == "HOSTNAME") hosts[idx] = val;
+    }
+    std::vector<ClusterNode> nodes;
+    std::map<int, bool> seen;
+    for (const auto& [k, _] : names) seen[k] = true;
+    for (const auto& [k, _] : sshs) seen[k] = true;
+    for (const auto& [k, _] : hosts) seen[k] = true;
+    for (const auto& [idx, _] : seen) {
+        ClusterNode n;
+        n.index = idx;
+        n.name = !names[idx].empty() ? names[idx] : (!hosts[idx].empty() ? hosts[idx] : sshs[idx]);
+        if (n.name.empty()) n.name = "rank-" + std::to_string(idx);
+        n.ssh_target = !sshs[idx].empty() ? sshs[idx] : hosts[idx];
+        n.is_local = (idx == 0);
+        nodes.push_back(std::move(n));
+    }
+    return nodes;
+}
+
+void TelemetryHub::set_fleet_nodes(std::vector<ClusterNode> nodes) {
+    if (nodes.empty()) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    cluster_nodes_.clear();
+    cluster_nodes_.reserve(nodes.size());
+    for (size_t i = 0; i < nodes.size() && i < 16; ++i) {
+        NodeGpuState st;
+        st.index = nodes[i].index >= 0 ? nodes[i].index : static_cast<int>(i);
+        st.name = nodes[i].name.empty() ? ("node-" + std::to_string(i)) : nodes[i].name;
+        st.ssh_target = nodes[i].ssh_target;
+        st.is_local = nodes[i].is_local;
+        if (st.is_local) {
+            st.temp_c = last_sys_.gpu_temp_c;
+            st.sm_mhz = last_sys_.gpu_sm_mhz;
+            st.mem_total = last_sys_.ram_total;
+            st.mem_used = last_sys_.ram_used;
+            st.online = true;
+        }
+        cluster_nodes_.push_back(std::move(st));
+    }
+    info_.world_size = static_cast<int>(cluster_nodes_.size());
+}
+
+void TelemetryHub::update_node_gpu_sample(int node_idx, const NodeGpuSample& sample) {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto& nd : cluster_nodes_) {
+        if (nd.index == node_idx) {
+            if (sample.has_nvidia_smi) {
+                nd.util_pct = sample.util_pct;
+                nd.temp_c = sample.temp_c;
+                nd.power_w = sample.power_w;
+                nd.power_limit_w = sample.power_limit_w;
+                if (sample.sm_mhz > 0) nd.sm_mhz = sample.sm_mhz;
+                nd.has_nvidia_smi = true;
+            }
+            if (sample.mem_total > 0) {
+                nd.mem_total = sample.mem_total;
+                nd.mem_used = sample.mem_used;
+            }
+            nd.online = sample.online;
+            if (nd.is_local && sample.has_nvidia_smi) {
+                last_sys_.gpu_temp_c = sample.temp_c;
+                if (sample.sm_mhz > 0) last_sys_.gpu_sm_mhz = sample.sm_mhz;
+            }
+            break;
+        }
+    }
+}
+
+NodeGpuSample TelemetryHub::probe_node_gpu(const ClusterNode& node) {
+    NodeGpuSample out;
+#ifdef __APPLE__
+    (void)node;
+    return out;
+#else
+    if (node.is_local) {
+        std::string smi = run_exec_capture(
+            {"nvidia-smi",
+             "--query-gpu=utilization.gpu,temperature.gpu,power.draw,power.limit,clocks.current.graphics",
+             "--format=csv,noheader,nounits"},
+            1800);
+        if (!smi.empty()) parse_node_probe_output(smi, out);
+        // Local memory from /proc/meminfo
+        std::ifstream mf("/proc/meminfo");
+        std::string key, rest;
+        uint64_t kb = 0;
+        uint64_t mem_total = 0, mem_avail = 0, mem_free = 0, cached = 0, buffers = 0;
+        while (mf >> key >> kb) {
+            std::getline(mf, rest);
+            uint64_t bytes = kb * 1024ULL;
+            if (key == "MemTotal:") mem_total = bytes;
+            else if (key == "MemAvailable:") mem_avail = bytes;
+            else if (key == "MemFree:") mem_free = bytes;
+            else if (key == "Cached:") cached = bytes;
+            else if (key == "Buffers:") buffers = bytes;
+        }
+        if (mem_total > 0) {
+            out.mem_total = mem_total;
+            uint64_t avail = mem_avail > 0 ? mem_avail : (mem_free + cached + buffers);
+            out.mem_used = (mem_total > avail) ? (mem_total - avail) : 0;
+            out.online = true;
+        }
+        return out;
+    }
+    if (!is_safe_ssh_token(node.ssh_target)) return out;
+    const std::string remote_cmd =
+        "nvidia-smi --query-gpu=utilization.gpu,temperature.gpu,power.draw,power.limit,clocks.current.graphics "
+        "--format=csv,noheader,nounits 2>/dev/null; "
+        "awk '/^(MemTotal|MemAvailable|MemFree|Cached|Buffers):/{print \"MEM\",$1,$2}' /proc/meminfo 2>/dev/null";
+    std::string res = run_exec_capture(
+        {"ssh", "-n",
+         "-o", "BatchMode=yes",
+         "-o", "ConnectTimeout=2",
+         "-o", "StrictHostKeyChecking=accept-new",
+         "-o", "ControlMaster=auto",
+         "-o", "ControlPersist=300",
+         "-o", "ControlPath=/tmp/dswebui-ssh-%r@%h:%p",
+         node.ssh_target, remote_cmd},
+        2500);
+    if (!res.empty()) parse_node_probe_output(res, out);
+    return out;
+#endif
+}
+
+void TelemetryHub::cluster_probe_loop() {
+    while (!sampler_stop_.load(std::memory_order_acquire)) {
+        std::vector<ClusterNode> targets;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            targets.reserve(cluster_nodes_.size());
+            for (const auto& nd : cluster_nodes_) {
+                targets.push_back(ClusterNode{nd.index, nd.name, nd.ssh_target, nd.is_local});
+            }
+        }
+        if (!targets.empty()) {
+            std::vector<std::future<NodeGpuSample>> futs;
+            futs.reserve(targets.size());
+            for (const auto& t : targets) {
+                futs.push_back(std::async(std::launch::async, [t]() { return probe_node_gpu(t); }));
+            }
+            for (size_t i = 0; i < targets.size(); ++i) {
+                NodeGpuSample smp = futs[i].get();
+                if (smp.online || smp.has_nvidia_smi) {
+                    update_node_gpu_sample(targets[i].index, smp);
+                }
+            }
+        }
+        for (int k = 0; k < 20 && !sampler_stop_.load(std::memory_order_acquire); ++k) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    }
 }
 
 void TelemetryHub::probe_static_hardware() {
@@ -537,6 +885,7 @@ void TelemetryHub::start_sampler() {
     if (sampler_thread_.joinable()) return;
     sampler_stop_.store(false, std::memory_order_release);
     sampler_thread_ = std::thread(&TelemetryHub::sampler_loop, this);
+    cluster_probe_thread_ = std::thread(&TelemetryHub::cluster_probe_loop, this);
 }
 
 void TelemetryHub::stop_sampler() {
@@ -544,6 +893,7 @@ void TelemetryHub::stop_sampler() {
     state_cv_.notify_all();
     log_cv_.notify_all();
     if (sampler_thread_.joinable()) sampler_thread_.join();
+    if (cluster_probe_thread_.joinable()) cluster_probe_thread_.join();
 }
 
 void TelemetryHub::poll_log_tail(TailState& ts) {
@@ -611,7 +961,7 @@ void TelemetryHub::poll_log_tail(TailState& ts) {
                     lvl = "warn";
                 }
                 log(ts.src, lvl, line, false);
-                if (ts.src == "eng") parse_engine_log_line(line);
+                if (ts.src == "eng" || ts.src == "srv") parse_engine_log_line(line);
             }
             start = static_cast<size_t>(i) + 1;
         }
@@ -625,6 +975,45 @@ void TelemetryHub::poll_log_tail(TailState& ts) {
 }
 
 void TelemetryHub::parse_engine_log_line(const std::string& line) {
+    // Parse front.log plan line so newly active sidecar slots display cached/reused context right away:
+    // "req 27 plan: session 1884845045186560 in place: it shares 688784 of 689844 bytes, 195100 ids in common"
+    {
+        unsigned long long rid = 0, sid = 0, sb = 0, tb = 0;
+        int common_ids = 0;
+        if (std::sscanf(line.c_str(), "req %llu plan: session %llu %*[^:]: it shares %llu of %llu bytes, %d ids",
+                        &rid, &sid, &sb, &tb, &common_ids) >= 5) {
+            std::lock_guard<std::mutex> lk(mu_);
+            last_plan_req_id_ = static_cast<uint64_t>(rid);
+            last_plan_reused_ = std::max(0, common_ids);
+            if (!has_direct_slot_hooks_) {
+                for (int i = 0; i < info_.max_slots; ++i) {
+                    auto& sl = slots_[static_cast<size_t>(i)];
+                    if (sl.is_processing && sl.req_id == 0) {
+                        sl.req_id = last_plan_req_id_;
+                        sl.session_id = static_cast<uint64_t>(sid);
+                        sl.reused = last_plan_reused_;
+                        sl.ctx_used = std::max(sl.ctx_used, last_plan_reused_);
+                        break;
+                    }
+                }
+            }
+            return;
+        }
+    }
+    // Parse session store capacity lines at engine startup
+    {
+        double gib = 0.0;
+        if (std::sscanf(line.c_str(), "session store: %lf GiB on every rank", &gib) == 1 && gib > 0.0) {
+            std::lock_guard<std::mutex> lk(mu_);
+            store_.ram_cap_bytes = static_cast<uint64_t>(gib * 1073741824.0);
+            return;
+        }
+        if (std::sscanf(line.c_str(), "session store's disk tier: %lf GiB", &gib) == 1 && gib > 0.0) {
+            std::lock_guard<std::mutex> lk(mu_);
+            store_.disk_cap_bytes = static_cast<uint64_t>(gib * 1073741824.0);
+            return;
+        }
+    }
     // Parse rank 0 completion summary line from serve.cpp:
     // "serve: req %llu session %016llx: prompt %u, reused %d (%s), prefill %.1f ms (%.0f tok/s), %zu tokens in %.1f ms (%.1f tok/s), %s; store %.1f MiB; ..."
     unsigned long long req_id = 0, sess_id = 0;
@@ -639,6 +1028,13 @@ void TelemetryHub::parse_engine_log_line(const std::string& line) {
         "serve: req %llu session %llx: prompt %u, reused %d (%31[^)]), prefill %lf ms (%lf tok/s), %llu tokens in %lf ms (%lf tok/s), %31[^;]",
         &req_id, &sess_id, &n_prompt, &reused, how, &pf_ms, &pf_tps, &n_out, &dec_ms, &dec_tps, fin);
     if (parsed >= 11 && std::isfinite(pf_ms) && std::isfinite(dec_ms)) {
+        if (auto pos = line.find("; store "); pos != std::string::npos) {
+            double store_mib = 0.0;
+            if (std::sscanf(line.c_str() + pos, "; store %lf MiB", &store_mib) == 1 && store_mib >= 0.0) {
+                std::lock_guard<std::mutex> lk(mu_);
+                store_.ram_used_bytes = static_cast<uint64_t>(store_mib * 1048576.0);
+            }
+        }
         CompletedRequestInfo c;
         c.req_id = static_cast<uint64_t>(req_id);
         c.session_id = static_cast<uint64_t>(sess_id);
@@ -710,6 +1106,11 @@ void TelemetryHub::sampler_loop() {
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (is_1s_tick) {
+                // Keep nvidia-smi temperature/clock if cluster_probe_loop updated it
+                if (!cluster_nodes_.empty() && cluster_nodes_[0].is_local && cluster_nodes_[0].has_nvidia_smi) {
+                    sys.gpu_temp_c = cluster_nodes_[0].temp_c;
+                    if (cluster_nodes_[0].sm_mhz > 0) sys.gpu_sm_mhz = cluster_nodes_[0].sm_mhz;
+                }
                 last_sys_ = sys;
                 if (have_gpu_probe) last_gpu_mem_ = gpu_sample;
             }
@@ -735,9 +1136,11 @@ void TelemetryHub::sampler_loop() {
                     any_active = true;
                     if (sl.state == "decode") {
                         ++dec_active;
-                        const double inst = static_cast<double>(delta) / dt;
-                        // Smooth 250ms delta with EMA so rate is responsive yet jitter-free
-                        sl.tok_s = (sl.tok_s > 0.0) ? (0.65 * sl.tok_s + 0.35 * inst) : inst;
+                        if (has_direct_slot_hooks_) {
+                            const double inst = static_cast<double>(delta) / dt;
+                            // Smooth 250ms delta with EMA so rate is responsive yet jitter-free
+                            sl.tok_s = (sl.tok_s > 0.0) ? (0.65 * sl.tok_s + 0.35 * inst) : inst;
+                        }
                         agg_dec_tps += sl.tok_s;
                     } else if (sl.state == "prefill") {
                         ++pf_active;
@@ -775,6 +1178,16 @@ void TelemetryHub::sampler_loop() {
                 push_hist(hist_gpu_temp_, last_sys_.gpu_temp_c);
                 push_hist(hist_disk_read_, last_sys_.disk_read_mb_s);
 
+                for (auto& nd : cluster_nodes_) {
+                    double u_val = nd.has_nvidia_smi
+                        ? std::max(nd.util_pct, (nd.is_local ? live_gpu_util_pct_ : 0.0))
+                        : live_gpu_util_pct_;
+                    double t_val = nd.has_nvidia_smi ? nd.temp_c : (nd.is_local ? last_sys_.gpu_temp_c : 0.0);
+                    push_hist(nd.hist_util, u_val);
+                    push_hist(nd.hist_temp, t_val);
+                    if (nd.has_nvidia_smi) push_hist(nd.hist_power, nd.power_w);
+                }
+
                 for (int i = 0; i < info_.max_slots; ++i) {
                     const size_t idx = static_cast<size_t>(i);
                     const auto& sl = slots_[idx];
@@ -797,6 +1210,7 @@ void TelemetryHub::on_slot_prefill_start(int slot, uint64_t req_id, uint64_t ses
     const size_t idx = static_cast<size_t>(slot);
     {
         std::lock_guard<std::mutex> lk(mu_);
+        has_direct_slot_hooks_ = true;
         auto& sl = slots_[idx];
         sl.is_processing = true;
         sl.state = "prefill";
@@ -828,6 +1242,7 @@ void TelemetryHub::on_slot_prefill_progress(int slot, int32_t prefill_done, int3
     const size_t idx = static_cast<size_t>(slot);
     {
         std::lock_guard<std::mutex> lk(mu_);
+        has_direct_slot_hooks_ = true;
         auto& sl = slots_[idx];
         sl.is_processing = true;
         sl.state = "prefill";
@@ -852,6 +1267,7 @@ void TelemetryHub::on_slot_decode_start(int slot, uint64_t req_id, int32_t ctx_u
     const size_t idx = static_cast<size_t>(slot);
     {
         std::lock_guard<std::mutex> lk(mu_);
+        has_direct_slot_hooks_ = true;
         auto& sl = slots_[idx];
         sl.is_processing = true;
         sl.state = "decode";
@@ -876,6 +1292,7 @@ void TelemetryHub::on_slot_decode_slice_end(int slot, int32_t ctx_used, int32_t 
     const size_t idx = static_cast<size_t>(slot);
     {
         std::lock_guard<std::mutex> lk(mu_);
+        has_direct_slot_hooks_ = true;
         auto& sl = slots_[idx];
         sl.ctx_used = std::clamp(ctx_used, 0, sl.n_ctx);
         sl.generated = std::max(0, total_generated);
@@ -899,6 +1316,7 @@ void TelemetryHub::on_slot_idle(int slot, int32_t ctx_used_retained) {
     const size_t idx = static_cast<size_t>(slot);
     {
         std::lock_guard<std::mutex> lk(mu_);
+        has_direct_slot_hooks_ = true;
         auto& sl = slots_[idx];
         sl.is_processing = false;
         sl.state = "idle";
@@ -1005,28 +1423,96 @@ void TelemetryHub::update_upstream_metrics(int32_t running, int32_t waiting,
                                            uint64_t gen_total, uint64_t prompt_total,
                                            uint64_t cached_total, double ttft_sum_s, uint64_t ttft_cnt,
                                            double prefill_sum_s, uint64_t prefill_cnt) {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (has_upstream_metrics_ && gen_total >= prev_up_gen_) {
-        upstream_live_tok_s_ = static_cast<double>(gen_total - prev_up_gen_);
-    } else {
-        upstream_live_tok_s_ = 0.0;
-    }
-    has_upstream_metrics_ = true;
-    upstream_running_ = std::max(0, running);
-    upstream_waiting_ = std::max(0, waiting);
-    prev_up_gen_ = gen_total;
-    queued_count_ = std::max(queued_count_, upstream_waiting_);
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        const auto now_mono = std::chrono::steady_clock::now();
+        const double now_ep = now_epoch_sec();
+        uint64_t gen_delta = 0;
+        uint64_t prompt_delta = 0;
+        if (has_upstream_metrics_) {
+            const double dt = std::clamp(
+                std::chrono::duration<double>(now_mono - prev_up_scrape_ts_).count(), 0.15, 5.0);
+            if (gen_total >= prev_up_gen_) {
+                gen_delta = gen_total - prev_up_gen_;
+                const double inst_tps = static_cast<double>(gen_delta) / dt;
+                upstream_live_tok_s_ = (running > 0)
+                    ? ((upstream_live_tok_s_ > 0.0 && inst_tps > 0.0) ? (0.4 * upstream_live_tok_s_ + 0.6 * inst_tps) : inst_tps)
+                    : 0.0;
+            } else {
+                upstream_live_tok_s_ = 0.0;
+            }
+            if (prompt_total >= prev_up_prompt_) prompt_delta = prompt_total - prev_up_prompt_;
+        } else {
+            upstream_live_tok_s_ = 0.0;
+        }
+        prev_up_scrape_ts_ = now_mono;
+        has_upstream_metrics_ = true;
+        const int32_t clamped_run = std::clamp(running, 0, info_.max_slots);
+        if (clamped_run != upstream_running_ || gen_delta > 0 || prompt_delta > 0) changed = true;
+        upstream_running_ = clamped_run;
+        upstream_waiting_ = std::max(0, waiting);
+        prev_up_gen_ = gen_total;
+        prev_up_prompt_ = prompt_total;
+        queued_count_ = upstream_waiting_;
 
-    // Only hydrate cumulative totals from upstream when direct engine hooks haven't populated them
-    if (tot_requests_ == 0 && prefill_cnt > 0) {
-        tot_requests_ = prefill_cnt;
-        tot_written_ = gen_total;
-        tot_prompt_ = prompt_total;
-        tot_reused_ = std::min(cached_total, prompt_total);
-        tot_prompt_ms_ = std::max(0.0, prefill_sum_s) * 1000.0;
-        tot_ttft_s_ = std::max(0.0, ttft_sum_s);
-        tot_ttft_cnt_ = ttft_cnt;
+        // Sidecar mode: mirror upstream active streams onto slots_[0..running-1] so slot cards reflect live traffic
+        if (!has_direct_slot_hooks_) {
+            const double per_slot_tps = (clamped_run > 0) ? (upstream_live_tok_s_ / static_cast<double>(clamped_run)) : 0.0;
+            const int32_t per_slot_gen = (clamped_run > 0 && gen_delta > 0)
+                ? static_cast<int32_t>(std::max<int64_t>(1, static_cast<int64_t>(std::lround(static_cast<double>(gen_delta) / clamped_run))))
+                : 0;
+            for (int i = 0; i < info_.max_slots; ++i) {
+                auto& sl = slots_[static_cast<size_t>(i)];
+                if (i < clamped_run) {
+                    const bool newly_active = !sl.is_processing;
+                    if (newly_active) {
+                        sl.started = now_ep;
+                        sl.generated = 0;
+                        sl.req_id = (i == 0 && last_plan_req_id_ > 0) ? last_plan_req_id_ : 0;
+                        sl.reused = (i == 0 && last_plan_reused_ > 0) ? last_plan_reused_ : 0;
+                        sl.prompt_tokens = sl.reused;
+                        sl.prefill_done = sl.reused;
+                        sl.ctx_used = sl.reused;
+                        sl.ttft_s = -1.0;
+                        sl.prompt_ms = -1.0;
+                        sl.api = "openai";
+                        sl.path = "/v1/chat/completions";
+                    }
+                    sl.is_processing = true;
+                    if (per_slot_gen > 0) {
+                        sl.generated += per_slot_gen;
+                        sl.ctx_used = std::min(sl.n_ctx, std::max(sl.prompt_tokens, sl.reused) + sl.generated);
+                    }
+                    if (upstream_live_tok_s_ > 0.0 || sl.generated > 0) {
+                        sl.state = "decode";
+                        sl.tok_s = per_slot_tps;
+                    } else {
+                        sl.state = "prefill";
+                        sl.tok_s = 0.0;
+                    }
+                } else {
+                    sl.is_processing = false;
+                    sl.state = "idle";
+                    sl.tok_s = 0.0;
+                    sl.req_id = 0;
+                }
+            }
+            live_decode_tok_s_ = (clamped_run > 0) ? upstream_live_tok_s_ : 0.0;
+        }
+
+        // Hydrate cumulative totals from upstream when direct engine hooks haven't populated them
+        if (tot_requests_ == 0 && prefill_cnt > 0) {
+            tot_requests_ = prefill_cnt;
+            tot_written_ = gen_total;
+            tot_prompt_ = prompt_total;
+            tot_reused_ = std::min(cached_total, prompt_total);
+            tot_prompt_ms_ = std::max(0.0, prefill_sum_s) * 1000.0;
+            tot_ttft_s_ = std::max(0.0, ttft_sum_s);
+            tot_ttft_cnt_ = ttft_cnt;
+        }
     }
+    if (changed) notify_state_changed();
 }
 
 void TelemetryHub::notify_state_changed() {
@@ -1369,37 +1855,76 @@ ojson TelemetryHub::build_state_json() const {
         {"restored_ms", store_.last_restored_ms},
     };
 
-    // Unified memory breakdown (strictly clamped so weights + kv + other == mem_used <= mem_total)
-    const uint64_t mem_total = last_gpu_mem_.mem_total > 0
+    auto dq_to_json = [](const std::deque<double>& dq, bool neg_as_null) {
+        ojson a = ojson::array();
+        for (double v : dq) {
+            if (neg_as_null && v < 0.0) a.push_back(nullptr);
+            else a.push_back(v);
+        }
+        return a;
+    };
+
+    // Unified memory breakdown & multi-node GPUs (strictly clamped so weights + kv + other == mem_used <= mem_total)
+    const uint64_t local_mem_total = last_gpu_mem_.mem_total > 0
         ? last_gpu_mem_.mem_total
         : (last_sys_.ram_total > 0 ? last_sys_.ram_total : info_.total_cluster_mem_bytes);
-    const uint64_t mem_used = std::min(mem_total, last_gpu_mem_.mem_used > 0 ? last_gpu_mem_.mem_used : last_sys_.ram_used);
+    const uint64_t local_mem_used = std::min(local_mem_total, last_gpu_mem_.mem_used > 0 ? last_gpu_mem_.mem_used : last_sys_.ram_used);
     const uint64_t raw_weights = last_gpu_mem_.weights_bytes > 0 ? last_gpu_mem_.weights_bytes : info_.weights_bytes_per_rank;
     const uint64_t raw_kv = last_gpu_mem_.kv_bytes > 0 ? last_gpu_mem_.kv_bytes : store_.ram_used_bytes;
-    const uint64_t weights_b = std::min(raw_weights, mem_used);
-    const uint64_t kv_b = std::min(raw_kv, mem_used - weights_b);
-    const uint64_t other_b = mem_used - weights_b - kv_b;
 
-    ojson gpu0 = ojson{
-        {"index", 0},
-        {"util", live_gpu_util_pct_},
-        {"temp", last_sys_.gpu_temp_c},
-        {"mem_used", mem_used},
-        {"mem_total", mem_total},
-        {"vram_parts", ojson{
-            {"experts", weights_b},
-            {"kv", kv_b},
-            {"other", other_b},
-        }},
-        {"sm_clock", last_sys_.gpu_sm_mhz > 0 ? ojson(last_sys_.gpu_sm_mhz) : ojson(nullptr)},
-        {"throttle", ""},
-    };
+    ojson hw_gpus = ojson::array();
+    ojson st_gpus = ojson::array();
+    ojson hist_gpus = ojson::array();
+    const bool multi_node = cluster_nodes_.size() > 1;
+    for (const auto& nd : cluster_nodes_) {
+        const uint64_t mt = nd.mem_total > 0 ? nd.mem_total : local_mem_total;
+        const uint64_t mu = std::min<uint64_t>(mt, nd.mem_used > 0 ? nd.mem_used : (nd.is_local ? local_mem_used : uint64_t{0}));
+        const uint64_t wb = std::min(raw_weights, mu);
+        const uint64_t kb = std::min(raw_kv, mu - wb);
+        const uint64_t ob = mu - wb - kb;
+        const double util_v = nd.has_nvidia_smi
+            ? (nd.util_pct > 0.0 ? nd.util_pct : (nd.is_local ? live_gpu_util_pct_ : 0.0))
+            : live_gpu_util_pct_;
+        const double temp_v = nd.has_nvidia_smi ? nd.temp_c : (nd.is_local ? last_sys_.gpu_temp_c : 0.0);
+        const int sm_v = nd.sm_mhz > 0 ? nd.sm_mhz : (nd.is_local ? last_sys_.gpu_sm_mhz : 0);
+
+        ojson g = ojson{
+            {"index", nd.index},
+            {"node", nd.name},
+            {"util", util_v},
+            {"temp", temp_v},
+            {"mem_used", mu},
+            {"mem_total", mt},
+            {"vram_parts", ojson{
+                {"experts", wb},
+                {"kv", kb},
+                {"other", ob},
+            }},
+            {"sm_clock", sm_v > 0 ? ojson(sm_v) : ojson(nullptr)},
+            {"throttle", ""},
+        };
+        if (nd.has_nvidia_smi && nd.power_w > 0.0) {
+            g["power"] = nd.power_w;
+            if (nd.power_limit_w > 0.0) g["power_limit"] = nd.power_limit_w;
+        }
+        hw_gpus.push_back(std::move(g));
+
+        std::string disp_name = multi_node ? (nd.name + " · GB10") : info_.gpu_name;
+        st_gpus.push_back(ojson{{"index", nd.index}, {"name", std::move(disp_name)}});
+
+        hist_gpus.push_back(ojson{
+            {"index", nd.index},
+            {"util", dq_to_json(nd.hist_util.empty() && nd.is_local ? hist_gpu_util_ : nd.hist_util, false)},
+            {"power", dq_to_json(nd.hist_power, false)},
+            {"temp", dq_to_json(nd.hist_temp.empty() && nd.is_local ? hist_gpu_temp_ : nd.hist_temp, false)},
+        });
+    }
 
     ojson disk_hist = ojson::array();
     for (double v : hist_disk_read_) disk_hist.push_back(v);
 
     ojson hardware = ojson{
-        {"gpus", ojson::array({std::move(gpu0)})},
+        {"gpus", std::move(hw_gpus)},
         {"cpu", last_sys_.cpu_pct},
         {"ram_total", last_sys_.ram_total},
         {"ram_used", last_sys_.ram_used},
@@ -1413,19 +1938,10 @@ ojson TelemetryHub::build_state_json() const {
     };
 
     ojson hardware_static = ojson{
-        {"gpus", ojson::array({ojson{{"index", 0}, {"name", info_.gpu_name}}})},
+        {"gpus", std::move(st_gpus)},
         {"cpu_name", cpu_name_},
         {"driver", info_.driver_version},
         {"cuda", info_.cuda_version},
-    };
-
-    auto dq_to_json = [](const std::deque<double>& dq, bool neg_as_null) {
-        ojson a = ojson::array();
-        for (double v : dq) {
-            if (neg_as_null && v < 0.0) a.push_back(nullptr);
-            else a.push_back(v);
-        }
-        return a;
     };
 
     ojson slot_hist = ojson::array();
@@ -1437,12 +1953,7 @@ ojson TelemetryHub::build_state_json() const {
         {"tok_s", dq_to_json(hist_tok_s_, true)},
         {"prefill_tok_s_mean", dq_to_json(hist_prefill_tok_s_, false)},
         {"slot_tok_s", std::move(slot_hist)},
-        {"gpus", ojson::array({ojson{
-            {"index", 0},
-            {"util", dq_to_json(hist_gpu_util_, false)},
-            {"power", ojson::array()},
-            {"temp", dq_to_json(hist_gpu_temp_, false)},
-        }})},
+        {"gpus", std::move(hist_gpus)},
     };
 
     return ojson{
@@ -1525,6 +2036,14 @@ std::string TelemetryHub::render_prometheus(bool engine_up) const {
 
     for (const auto& [fin, cnt] : finish_reasons_) {
         line("ds41f_request_finish_reason_total{finish_reason=\"" + escape_prom_label(fin) + "\"} " + std::to_string(cnt));
+    }
+    for (const auto& nd : cluster_nodes_) {
+        std::string lbl = "{rank=\"" + std::to_string(nd.index) + "\",node=\"" + escape_prom_label(nd.name) + "\"}";
+        line("ds41f_node_gpu_temp_celsius" + lbl + " " + fmt_f6(nd.temp_c));
+        line("ds41f_node_gpu_utilization_percent" + lbl + " " + fmt_f6(nd.util_pct));
+        if (nd.has_nvidia_smi) {
+            line("ds41f_node_gpu_power_watts" + lbl + " " + fmt_f6(nd.power_w));
+        }
     }
     return out;
 }

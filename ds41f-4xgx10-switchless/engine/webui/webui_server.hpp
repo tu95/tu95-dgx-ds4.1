@@ -10,7 +10,7 @@ namespace dswebui {
 
 struct WebUiConfig {
     std::string host = "127.0.0.1";
-    int port = 8090;
+    int port = 8000;
     std::string web_dir = "web";
     std::string api_key;                 // optional bearer / x-api-key protecting UI & API endpoints
     std::string upstream_url;            // e.g. "http://127.0.0.1:8888" (admin-configured only; never from client)

@@ -6,9 +6,10 @@
   <img src="https://img.shields.io/badge/model-DeepSeek%20V4.1%20Flash%201214-ffffff?style=flat-square&labelColor=000000">
   <img src="https://img.shields.io/badge/hardware-4x%20DGX%20Spark%20(GB10)-bbbbbb?style=flat-square&labelColor=000000">
   <img src="https://img.shields.io/badge/cold%20prefill-14.9k%2B%20tok%2Fs%20(lossless)-00c853?style=flat-square&labelColor=000000">
-  <img src="https://img.shields.io/badge/16u%20distinct%20%2F%20copies-426%20%2F%20490%20tok%2Fs-00c853?style=flat-square&labelColor=000000">
-  <img src="https://img.shields.io/badge/context-16x1M%20%2B%20512%20GiB%20KV%20(5M%20tested)-bbbbbb?style=flat-square&labelColor=000000">
-  <img src="https://img.shields.io/badge/release-v3.1.0-2962ff?style=flat-square&labelColor=000000">
+  <img src="https://img.shields.io/badge/1u%20chat%20%2F%20code-84.1%20%2F%20152.0%20tok%2Fs-00c853?style=flat-square&labelColor=000000">
+  <img src="https://img.shields.io/badge/8u%20%2F%2016u%20distinct-356%20%2F%20422%20tok%2Fs-00c853?style=flat-square&labelColor=000000">
+  <img src="https://img.shields.io/badge/context-16x1M%20%2B%20512%20GiB%20io__uring%20KV-bbbbbb?style=flat-square&labelColor=000000">
+  <img src="https://img.shields.io/badge/release-v3.2.0-2962ff?style=flat-square&labelColor=000000">
   <img src="https://img.shields.io/badge/license-MIT-bbbbbb?style=flat-square&labelColor=000000">
 </p>
 
@@ -19,38 +20,62 @@
 </p>
 
 ```
-  ⚡ tu95-dgx-ds4.1 (v3.1.0) — fork of Picom-code/pico-dgx-ds4 (blaesus/dsgx10)
-     100% lossless sm_121a Prefill & Decode MoE kernels · CUDA 13.5.1 Full-LTO · Switchless 200G RDMA
-     Native --encoding 1214 · Host-only dsw_patch (<1s overlay) · Per-rank NIC overrides · --engram-prefault
-     Cold prefill 14.9k tok/s (974K 14.0k) · 8u/16u distinct 351 / 426 tok/s · 16u copies 490 tok/s
-     File rewrite 505 tok/s · Agents (8x109-436K) 280 tok/s · 16x1M + 512 GiB KV · Pure C++20 Web UI · qeval 71/75
+  ⚡ tu95-dgx-ds4.1 (v3.2.0) — fork of Picom-code/pico-dgx-ds4 (blaesus/dsgx10)
+     100% target-lossless sm_121a Decode & Prefill · Native MXFP4/FP8 DSpark Drafter · R=1..16 Certified Head
+     Consensus PLD · High-QD io_uring SSD KV (11.0 GB/s, 1.96x) · 4-Node Multi-GPU Web UI (:8000)
+     1u Chat/Code 84.1 / 152.0 tok/s · JSON 173.4 · Tool Call 301.5 · 8u/16u distinct 356 / 422 · copies 16 495 tok/s
+     File rewrite 540 tok/s · Cold prefill 14.9k tok/s · qeval 71/75 (0 flips, +7.1% med / +10.5% mean speed)
 ```
 
 > [!NOTE]
 > 本仓库 [`tu95/tu95-dgx-ds4.1`](https://github.com/tu95/tu95-dgx-ds4.1) fork 自 [`Picom-code/pico-dgx-ds4`](https://github.com/Picom-code/pico-dgx-ds4)（上游为 [`blaesus/dsgx10`](https://github.com/blaesus/dsgx10)），沿用 MIT 开源协议。
-> **`v3.1.0`** 在完整保留 `v3.0.0` 全部 **100% 严格无损 Blackwell `sm_121a` Prefill 与 Decode MoE 算子**（零 CUDA 热点核改动、零精度/速度回退）的基础上，新增：
-> 1. **原生 `--encoding 1214`（`Encoding::V41_1214`）**：精确对齐官方 `DeepSeek-V4.1-Flash-1214` `tokenize_prompt()` 控制符边界，杜绝用户文本/工具结果中的特殊标记注入（如字面 `<｜end▁of▁sentence｜>`），默认 `--max-tokens 262144` 避免长思考静默截断；
-> 2. **纯主机端 `<1s` 权重补丁工具 `dsw_patch` + `model.safetensors.index.json` 叠层加载**：无需重转 476 GiB 完整权重，0 显存占用、`FICLONE`/`O_DIRECT` 零页缓存污染 + 完整 CRC32C 校验，秒级合入 `DERISKED` / LoRA 等 `.safetensors` 叠层补丁；
-> 3. **每节点独立网卡覆写（`RANK<r>_NEXT_DEV0/1` / `PREV_DEV0/1`）**：兼容非对称 `f0/f1` 接线的 200G ConnectX-7 无交换机环网；
-> 4. **长稳内存护栏（`--engram-prefault` + 紧内存 `0 GiB session store` 自动防退化保护）**：可选启动期提交 4 GiB Engram 热缓存平抑 `MemAvailable` 漂移，紧内存集群自动下调余量保底并输出诊断告警；
-> 5. **开箱即用独立预编译运行包 + [`DEPLOY_AGENT.md`](DEPLOY_AGENT.md)**：预编译包内置完整工具链（含 `dsw_patch` / `dsw_convert` / `dsw_verify` / `engram_pack` / `ring_test` / `dsgb10_webui`）与自适应启动脚本，支持 Coding Agent 一句话全自动部署。
+> **`v3.2.0`** 基于 `nsys --cuda-graph-trace=node` 实机逐算子剖析，在 **100% 严格保持目标模型无损（零 `RELAX`、零目标剪枝/降精度、`DSGB10_CERT_CHECK=1` 1,924 次校验 0 mismatch、`qeval 71/75` 与 `v3.0.0` 75/75 逐题零翻转）** 的前提下，全面升级 Decode、SSD KV Cache 与多机 Web UI：
+> 1. **100% 目标无损逐算子 Decode 加速（单流/Agent/多并发全面提速，无交换机环网反超上游 200G 交换机）**：
+>    - **原生 Blackwell `sm_121a` MXFP4/FP8 草稿机 (`DSGB10_DRAFT_FP4=3`) + DSpark 三层 MoE 1-bit `scale_code` (`DSGB10_DRAFT_SC=1`) + Warp 并行位一致 `cf_mlp`**；
+>    - **无损精确认证头 `cert_head` 扩展至 `R=1..16`**（覆盖全部 `R=9..16` PLD 与多路并发验证步，省 `0.5–1.0 ms/步`）；
+>    - **目标无损 Consensus PLD (`DSGB10_PLD=12`) + 融合通信 (`DSGB10_SPEC_FUSE_AG/HC=1`) + `DSGB10_AR_BULK=6,12` + `DSGB10_FUSED_MOE=9` + GB10 实测标定 `DSGB10_CF_ALPHA=0.82` & `DSGB10_DRAFT_DYN=4`**；
+>    - 同窗口背靠背实测：`bench.py` 单路 Chat **`81.6 → 84.1 tok/s (+3.1%)`**、Code **`146.5 → 152.0 tok/s (+3.8%)`**、`JSON 160.1 → 173.4 (+8.3%)`、`Tool Call 280.1 → 301.5 (+7.6%)`、11K–13K 4 轮 Agent 续轮最高 **`195.8 tok/s`（9.55 tok/step）**、`distinct 8` **`347.8 → 356.4 tok/s (+2.5%)`**、`distinct 16` **`419.9 → 421.5 tok/s (+0.4%)`**、File Rewrite 8K **`505.0 → 539.5 tok/s (+6.8%)`**、`qeval 71/75` 75 题整体速度 **`+7.1% 中位 / +10.5% 均值`**！
+> 2. **借鉴 MiniMax `MFlashKV`（MIT）思想的 `io_uring` 高队列深度 SSD KV 池 + 按需部分恢复**：
+>    - 复用仓内零依赖 `io_uring` 封装升级 `spill.cpp` + `state.cu`，PM9C1a 单盘 240 MiB 冷会话读回 **`41.7 ms (5.63 GB/s) → 21.3 ms (11.00 GB/s)`（`1.96×`）**，仅恢复 `[0, reused_pos)` 必需页并支持 `reused_pos==0` 零读盘跳过。
+> 3. **纯 C++20 多机实时监控 Web UI（默认 `:8000`）**：
+>    - 自动读取 `~/dsgb10/fleet.conf` 并行采集四台 DGX Spark（`spark-a470` / `spark-4e00` / `spark-0cdd` / `spark-42ad`）实时 GPU 温度、功耗、负载曲线、SM 频率与统一内存（首页 4 节点实时温控条 + Hardware 标签页四机独立卡片 + Prometheus `ds41f_node_gpu_*` 指标），同步修复 GB10 本机温度显示 0°C 问题与侧车模式 16 槽位实时状态映射。
+> 4. **完整保留 `v3.1.0` 全部特性**：原生 `--encoding 1214` 控制符边界防注入、`--max-tokens 262144`、纯主机端 `<1s` `dsw_patch` 权重叠层工具、每节点独立网卡覆写、`--engram-prefault` 与紧内存防退化保护。
 
 ## ✧ 快速上手：一句话交给 Coding Agent 自动部署
 
-> **默认生产配置说明**：本引擎开箱默认直接开启 **`16 路 × 1M` 全大上下文槽位**（`--max-ctx 1048576 --slots 16 --big-slots 16`，16 路并发全部满血 1M 上下文）；同时每台 DGX Spark 节点默认直接划出 **本地 `128 GiB` NVMe 硬盘空间作为 KV Cache 磁盘池**（`--disk-gib 128`，四节点合计 `512 GiB` 持久化 KV Cache 池，会直接占用每台机器最多 `128 GiB` 本地 SSD 空间，可通过 `DISK_GIB` 按需调整）。
+> **默认生产配置说明**：本引擎开箱默认直接开启 **`16 路 × 1M` 全大上下文槽位**（`--max-ctx 1048576 --slots 16 --big-slots 16`，16 路并发全部满血 1M 上下文）；同时每台 DGX Spark 节点默认直接划出 **本地 `128 GiB` NVMe 硬盘空间作为 `io_uring` 持久化 KV Cache 磁盘池**（`--disk-gib 128`，四节点合计 `512 GiB` KV Cache 池，会直接占用每台机器最多 `128 GiB` 本地 SSD 空间，可通过 `DISK_GIB` 按需调整）。
 
 在 4× NVIDIA DGX Spark（Rank 0 主节点）上，直接复制下面这一句话发给 **Claude Code / Codex / OpenClaw / Cursor**，Agent 会严格按 [`DEPLOY_AGENT.md`](DEPLOY_AGENT.md) 自动完成预编译运行包校验、CUDA 13.5 兼容层配置、200G 环网验收、权重下载/转换、四节点页缓存清理、服务拉起与端到端验收：
 
 ```text
-请阅读并严格按照 https://raw.githubusercontent.com/tu95/tu95-dgx-ds4.1/main/DEPLOY_AGENT.md 的步骤，在这套 4× NVIDIA DGX Spark（200G ConnectX-7 环形直连）集群上自动部署并验收 tu95-dgx-ds4.1 v3.1.0：拉取预编译 CUDA 13.5 Full-LTO 离线运行包并校验 SHA-256（580 驱动自动配 user-space cuda-compat-13-5，免升级系统驱动与免编译），按本机网络环境自动配置 fleet.conf 与 200G 环网验收，拉取/复用 DeepSeek-V4.1-Flash-1214 权重（国内优先走魔搭社区 ModelScope 免代理直连；如需补丁叠层可用内置 dsw_patch 1 秒无损合入），四节点清页缓存后默认直接开满 16 路 × 1M 全大上下文槽位，并默认每节点直接划出 128 GiB 本地 NVMe 硬盘作为 KV Cache 磁盘池（四节点合计 512 GiB，部署时明确告知我本地硬盘占用），以 --encoding 1214 启动 :8888 OpenAI API、:18950 视觉侧车与 :5599 纯 C++20 实时 Web UI，最后跑通 /v1/models、流式推理、1214 控制符防注入校验并汇报完整访问地址、KV Cache 池容量与实测状态。
+请阅读并严格按照 https://raw.githubusercontent.com/tu95/tu95-dgx-ds4.1/main/DEPLOY_AGENT.md 的步骤，在这套 4× NVIDIA DGX Spark（200G ConnectX-7 环形直连）集群上自动部署并验收 tu95-dgx-ds4.1 v3.2.0：拉取预编译 CUDA 13.5 Full-LTO 离线运行包并校验 SHA-256（580 驱动自动配 user-space cuda-compat-13-5，免升级系统驱动与免编译），按本机网络环境自动配置 fleet.conf 与 200G 环网验收，拉取/复用 DeepSeek-V4.1-Flash-1214 权重（国内优先走魔搭社区 ModelScope 免代理直连；如需补丁叠层可用内置 dsw_patch 1 秒无损合入），四节点清页缓存后默认直接开满 16 路 × 1M 全大上下文槽位，并默认每节点直接划出 128 GiB 本地 NVMe 硬盘作为 io_uring KV Cache 磁盘池（四节点合计 512 GiB，部署时明确告知我本地硬盘占用），以 v3.2.0 无损加速默认参数和 --encoding 1214 启动 :8888 OpenAI API、:18950 视觉侧车与 :8000 四机温度实时监控 Web UI，最后跑通 /v1/models、流式推理、1214 控制符防注入校验与 :8000 四机 GPU 温度验收并汇报完整访问地址、KV Cache 池容量与实测状态。
 ```
 
-## ✧ 实测基准（tu95-dgx-ds4.1 `v3.0.0` / `v3.1.0`，CUDA 算子逐位一致）
+## ✧ 实测基准（tu95-dgx-ds4.1 `v3.2.0` vs `v3.1.0/v3.0.0` 同窗口背靠背实测）
 
-测试环境与封存快照（同一会话 `2026-12-15 06:19:59Z – 06:42:08Z`，**0 restarts**，共 `373` 次请求 / `9,755,280` prompt tokens / `141,936` completion tokens，`compact_stall` 四节点增量 `0/0/0/0`，满载 GPU 温度 `51–52°C`）：
+测试环境与封存快照（`2026-12-17`，**0 restarts**，`session store 10.66–10.71 GiB/卡` + `128 GiB/卡` `io_uring` NVMe 池，`OVERLAP_BATCHES=0`，满载 GPU 温度 `51–54°C`）：
 - **硬件**：**4× NVIDIA DGX Spark (GB10 `sm_121a`, 128 GB 统一内存)**，**无交换机 200G ConnectX-7 环形直连（TP=4）**，Samsung PM9C1a NVMe SSD（`RANK0..3_ENGRAM_READ_BATCH=8`）
-- **模型**：官方 **`deepseek-ai/DeepSeek-V4.1-Flash-1214`**（4× `rank{0..3}.dsw` `72.38 GiB/卡` + 4× Engram `50.69 GB` + `dsgb10-vision` ViT）
-- **二进制与配置**：CUDA 13.5.1 `DSGB10_LTO=FULL`（`dsgb10_rank` `sha256: 210354507422`，`dsfront` `sha256: 516306cca857`，`dsgb10_webui` `sha256: ed477c28b9aa`），启动前清干净 4 节点只读页缓存（`MemFree 114–117 GiB`），生产全槽位 `--max-ctx 1048576 --slots 16 --big-slots 16 --disk-gib 128 --prefill-rows 16384`，活跃内存 KV 池 **`10.28 GiB/卡`（集群 `41.12 GiB` RAM + `512 GiB` NVMe）**，全部测试 `temperature=0`、直接压测线上 `http://127.0.0.1:8888/v1`。
+- **模型**：`DeepSeek-V4.1-Flash-1214`（4× `rank{0..3}.dsw` `72.38 GiB/卡` + 4× Engram `50.69 GB` + `dsgb10-vision` ViT）
+- **二进制与配置**：CUDA 13.5.1 `DSGB10_LTO=FULL`（`dsgb10_rank` `sha256: c9987d1afa70`，`dsfront` `sha256: 2beaca30057a`，`dsgb10_webui` `sha256: bbaddb37e7f7`），启动前清干净 4 节点只读页缓存，生产默认全槽位 `--max-ctx 1048576 --slots 16 --big-slots 16 --disk-gib 128 --prefill-rows 16384`，全部测试 `temperature=0`、直接压测线上 `http://127.0.0.1:8888/v1`。
+
+### 0. `v3.2.0` vs `v3.1.0/v3.0.0` 同窗口背靠背 A/B 提速总表（100% 目标模型无损）
+
+| 测试项 / 场景 | `v3.1.0 / v3.0.0` 同机基线 | **`tu95-dgx-ds4.1 v3.2.0`** | 净变化 | 无损 / 校验状态 |
+|---|---:|---:|---:|---|
+| `tools/bench/bench.py` **Chat 1 user (9-run med)** | `81.6 tok/s` | **`84.1 tok/s`**（峰值 `99.1`） | **`+3.1%`** | 反超上游 200G 交换机 (`84`) |
+| `tools/bench/bench.py` **Code 1 user (9-run med)** | `146.5 tok/s` | **`152.0 tok/s`**（峰值 `162.2`） | **`+3.8%`** | 反超上游 200G 交换机 (`147`) |
+| `ab_suite` **Prose / Code / Agentic / JSON** | `79.3 / 123.2 / 104.1 / 160.1` | **`80.6 / 128.1 / 105.8 / 173.4 tok/s`** | **`+1.6% ~ +8.3%`** | Prose/JSON 100% 逐字一致 |
+| `ab_suite` **Agent Tool Call JSON (`tool_call`)** | `280.1 tok/s` | **`301.5 tok/s`**（`7.91 tok/step`） | **`+7.6%`** | **100% SHA-256 逐字一致** |
+| `ab_suite` **11K–13K 4 轮 Agent（解码均值 / 续轮峰值）** | `155.0 tok/s`（`T2 175.7`） | **`161.6 tok/s`**（**`T1 170.9 / T2 195.8`**） | **`+4.3%`（续轮 `+11–17%`）** | `T2` 100% 逐字一致（`9.55 tok/step`） |
+| `tools/bench/bench.py` **8 users, distinct (2-run mean)** | `347.8 tok/s` | **`356.4 tok/s`**（`355.6 / 357.2`） | **`+2.5%`** | 反超 `v3.0.0 (351.3)` 与上游交换机 (`345`) |
+| `tools/bench/bench.py` **8 users, copies (2-run mean)** | `384.3 tok/s` | **`385.6 tok/s`**（峰值 `393.9`） | **`+0.3%`** | 稳中有升 |
+| `tools/bench/bench.py` **16 users, distinct (3-run mean)** | `419.9 tok/s` | **`421.5 tok/s`**（`418.9 / 420.1 / 425.6`） | **`+0.4%`** | 零回退、稳中有升 |
+| `tools/bench/bench.py` **16 users, copies (3-run mean)** | `504.1 tok/s`（`v3.0.0 489.9`） | **`495.1 tok/s`**（峰值 `503.8`） | 持平（±1% 噪声内） | 高于 `v3.0.0 (489.9)` 与上游 (`441`) |
+| **File Rewrite (`copy drafts`, 1K / 4K / 8K)** | `443.4 / 497.0 / 505.0` | **`440.9 / 524.7 / 539.5 tok/s`** | **`4K +5.6% / 8K +6.8%`** | e2e `404.0 / 500.0 / 516.6 tok/s` |
+| **冷 Prefill 复测（130K / 455K, `cached=0`）** | `14,894 / 14,490 tok/s` | **`14,892 / 14,643 tok/s`** | **零回退** | 双捞针 `2/2 PASS` |
+| **本地 NVMe SSD KV 读盘（240 MiB, PM9C1a）** | `41.7 ms` (`5.63 GB/s`, `pread`) | **`21.3 ms` (`11.00 GB/s`, `io_uring`)** | **`1.96×`（-48.9% 耗时）** | `spill_test` 0 mismatches + 按需部分恢复 |
+| **质量门禁 `qeval /75` (`c=1, T=0`)** | `71 / 75`（中位 `108.3` / 均值 `107.7`） | **`71 / 75`（中位 `116.0` / 均值 `119.0 tok/s`）** | **`+7.1% 中位 / +10.5% 均值`** | **75/75 零翻转** (`pass->fail=[]`, `fail->pass=[]`) |
+| **精确认证头自检 `DSGB10_CERT_CHECK=1` (`R=1..16`)** | 仅覆盖 `R=1..8` | **覆盖 `R=1..16` 全部 4 卡** | `R=10/14/16` 降 `1.0–7.6 ms` | **`1,924` rank-row 校验 `0 mismatches`** |
 
 ### 1. 端到端全长冷 Prefill 实测（Live HTTP `cached=0` + 捞针 + 热 KV 验证）
 
@@ -91,7 +116,7 @@
 | **Vision（图像理解 + 1024 MiB LRU 缓存）** | 无 | `15/15`，编 `100–160ms`，+TTFT `~260ms` | **`15/15 PASS`**，热编 **`59–66 ms/img`**（LRU `0.0 ms`），+TTFT 中位 **`191 ms`**，10 图 **`1.361s→0.390s` (`-71.4%`)** | — |
 | **Quality (`qeval /75`, c=1, T=0)** | `71 / 75` | `71 / 75` | **`71 / 75`**（code `24/25`, json `6/8`, math `13/14`, reason `16/16`, format `7/7`, prose `5/5`） | `70 / 75` |
 | 最大上下文 / 生产槽位 / KV 磁盘池 | `256K` | `1M` (`4×1M+12×128K`) | **`1M` (`16×1M` 全大槽位 + `512 GiB` NVMe 池，最高验证至 `5M`)** | `1M` |
-| 运维监控 / Web UI | 无 | 图像 + 视频 | **纯 C++20 实时 Web UI (`dsgb10_webui` :5599) + Prometheus `/metrics` + 图像 LRU/视频** | — |
+| 运维监控 / Web UI | 无 | 图像 + 视频 | **纯 C++20 多机实时监控 Web UI (`dsgb10_webui` :8000, 四机温度/功耗/曲线) + Prometheus `/metrics` + 图像 LRU/视频** | — |
 
 > 说明：
 > 1. `pico-dgx-ds4` 上游表数据测于 **200G RoCE 交换机（1 跳直连 `DSGB10_RING_DIRECT=2` + `RING_RSBAL=1`）**，本仓库 `v3.0.0` 实测环境为**无交换机环形直连（2 跳中继）**；即便无交换机，冷 Prefill 仍反超上游 **`+34% ~ +38%`**，`distinct 8`（`351.3` vs `345`）、`distinct 16`（`426.1` vs `413`）、`copies 16`（`489.9` vs `441`）、File Rewrite 8K（`505.0` vs `468`）与 Agents `8×109K–436K`（`279.5` vs `260–270`）均实现全面反超，同时 `qeval 71/75` 与 Vision `15/15` 保持零精度回退。

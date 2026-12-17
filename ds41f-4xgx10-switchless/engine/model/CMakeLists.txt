@@ -10,6 +10,10 @@ target_link_libraries(coll_tests dsmodel)
 add_executable(spec_batch_test tests/spec_batch_test.cu)
 target_include_directories(spec_batch_test PRIVATE ${CMAKE_SOURCE_DIR})
 
+# SpillFile io_uring vs pwrite/pread byte-exact verification & NVMe throughput microbench
+add_executable(spill_test tests/spill_test.cu)
+target_link_libraries(spill_test dsmodel)
+
 # Profiling builds (-DDSGB10_NVTX=ON): NVTX ranges per turn, chunk, layer and part for nsys (model/nvtx.h),
 # and DSGB10_ROUTE_DUMP (model/prefill.cu). The ranges cost nothing without a profiler attached.
 option(DSGB10_NVTX "NVTX ranges in the model and the server, for nsys" OFF)

@@ -349,11 +349,95 @@ void test_http_security_sse_and_bench() {
     fs::remove_all(tmp_root, ec);
 }
 
+void test_sidecar_slot_mirroring() {
+    ClusterInfo info;
+    info.max_slots = 16;
+    TelemetryHub hub(info);
+    // Initial scrape: 1 active stream, prefilling
+    hub.update_upstream_metrics(1, 0, 100, 500, 0, 0.1, 1, 0.1, 1);
+    auto st1 = hub.build_state_json();
+    CHECK(st1["slots"].size() == 16, "sidecar slots array has 16 entries");
+    CHECK(st1["slots"][0]["is_processing"] == true, "sidecar slot 0 is active when running=1");
+    CHECK(st1["slots"][1]["is_processing"] == false, "sidecar slot 1 is idle when running=1");
+    // Second scrape after 200ms with 2 streams generating 60 tokens -> both slots active & decoding with tok_s > 0
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    hub.update_upstream_metrics(2, 1, 160, 1000, 400, 0.2, 2, 0.2, 2);
+    auto st2 = hub.build_state_json();
+    CHECK(st2["slots"][0]["is_processing"] == true && st2["slots"][0]["state"] == "decode",
+          "sidecar slot 0 transitions to decode");
+    CHECK(st2["slots"][1]["is_processing"] == true && st2["slots"][1]["state"] == "decode",
+          "sidecar slot 1 transitions to decode");
+    CHECK(st2["slots"][0]["tok_s"].get<double>() > 0.0, "sidecar slot 0 reports positive tok_s");
+    CHECK(st2["live"]["slots"]["active"] == 2, "live.slots.active matches running=2");
+    // Idle transition: running=0 clears all slots
+    hub.update_upstream_metrics(0, 0, 160, 1000, 400, 0.2, 2, 0.2, 2);
+    auto st3 = hub.build_state_json();
+    CHECK(st3["slots"][0]["is_processing"] == false && st3["slots"][0]["state"] == "idle",
+          "sidecar slot 0 returns to idle when running=0");
+    CHECK(st3["slots"][1]["is_processing"] == false && st3["slots"][1]["state"] == "idle",
+          "sidecar slot 1 returns to idle when running=0");
+}
+
+void test_multi_node_cluster_gpu() {
+    namespace fs = std::filesystem;
+    fs::path tmp = fs::temp_directory_path() / ("dswebui_fleet_" + random_hex(8) + ".conf");
+    {
+        std::ofstream f(tmp);
+        f << "# test fleet\n"
+          << "RANK0_NAME=spark-a470\n"
+          << "RANK0_SSH=gx1000@192.168.100.101\n"
+          << "RANK1_NAME=\"spark-4e00\"\n"
+          << "RANK1_SSH=gx1000@192.168.100.104\n"
+          << "RANK2_NAME=spark-0cdd\n"
+          << "RANK2_SSH=gx1000@192.168.100.103\n"
+          << "RANK3_NAME=spark-42ad\n"
+          << "RANK3_SSH=gx1000@192.168.100.102\n";
+    }
+    auto nodes = TelemetryHub::parse_fleet_conf(tmp.string());
+    fs::remove(tmp);
+    CHECK(nodes.size() == 4, "parse_fleet_conf parsed 4 nodes");
+    CHECK(nodes[0].name == "spark-a470" && nodes[0].is_local, "rank 0 is local spark-a470");
+    CHECK(nodes[1].name == "spark-4e00" && !nodes[1].is_local && nodes[1].ssh_target == "gx1000@192.168.100.104",
+          "rank 1 parsed quotes & ssh");
+    CHECK(nodes[3].index == 3 && nodes[3].name == "spark-42ad", "rank 3 parsed");
+
+    ClusterInfo info;
+    info.max_slots = 16;
+    TelemetryHub hub(info);
+    hub.set_fleet_nodes(nodes);
+    for (int i = 0; i < 4; ++i) {
+        NodeGpuSample s;
+        s.util_pct = 20.0 + i * 10.0;
+        s.temp_c = 35.0 + i * 2.0;
+        s.power_w = 12.5 + i * 3.0;
+        s.power_limit_w = 120.0;
+        s.sm_mhz = 2400 + i * 5;
+        s.mem_total = 128ULL << 30;
+        s.mem_used = (96ULL + static_cast<uint64_t>(i)) << 30;
+        s.has_nvidia_smi = true;
+        s.online = true;
+        hub.update_node_gpu_sample(i, s);
+    }
+    ojson st = hub.build_state_json();
+    CHECK(st["hardware"]["gpus"].size() == 4, "hardware.gpus exposes all 4 nodes");
+    CHECK(st["hardware_static"]["gpus"].size() == 4, "hardware_static.gpus exposes all 4 nodes");
+    CHECK(st["history"]["gpus"].size() == 4, "history.gpus exposes all 4 nodes");
+    CHECK(st["hardware"]["gpus"][0]["node"] == "spark-a470", "rank 0 node name exposed");
+    CHECK(st["hardware"]["gpus"][2]["node"] == "spark-0cdd", "rank 2 node name exposed");
+    CHECK(st["hardware"]["gpus"][3]["temp"].get<double>() == 41.0, "rank 3 temp accurate");
+    CHECK(st["hardware"]["gpus"][1]["power"].get<double>() == 15.5, "rank 1 power accurate");
+    std::string prom = hub.render_prometheus(true);
+    CHECK(prom.find("ds41f_node_gpu_temp_celsius{rank=\"3\",node=\"spark-42ad\"} 41.0") != std::string::npos,
+          "prometheus exposes per-node gpu temp");
+}
+
 }  // namespace
 
 int main() {
     test_security_helpers();
     test_bounded_memory_and_oom_guards();
+    test_sidecar_slot_mirroring();
+    test_multi_node_cluster_gpu();
     test_http_security_sse_and_bench();
     std::printf("dswebui_test: %d passed, %d failed\n", g_pass.load(), g_fail.load());
     return g_fail.load() == 0 ? 0 : 1;

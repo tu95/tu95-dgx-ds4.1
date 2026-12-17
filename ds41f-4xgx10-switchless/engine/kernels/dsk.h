@@ -180,6 +180,14 @@ void gemv_fp8w_f32(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_
 // 4, K a multiple of 128 * wk. Each output is gemv_fp8w_f32's with the same wk on the same weight values.
 void gemv_fp4w_f32(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, float* yf,
                    GemvCfg cfg, cudaStream_t st);
+// Native sm_121a FP8-act x L3-MXFP4-weight -> BF16 GEMV (for DSpark drafter weights; target model stays untouched).
+// W4/S4 in tile_fp4 L3 layout ([N/16][K/64][32 lanes][16 B], [N/16][K/64][8][4 B]); M <= 16, N % (16 * mt * wn) == 0,
+// K % 64 == 0.
+void quant_fp8_l1_to_mxfp4_l3(const uint8_t* w8, const uint8_t* s8, int N, int K, uint8_t* w4, uint8_t* s4,
+                              cudaStream_t st);
+void quant_bf16_l2_to_fp8_l1(const uint8_t* w_l2, int N, int K, uint8_t* w8, uint8_t* s8, cudaStream_t st);
+void gemv_fp8x4_bf16(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W4, const uint8_t* S4, int N, int K,
+                     __nv_bfloat16* y, GemvCfg cfg, cudaStream_t st);
 
 // ---- norm_router.cu
 // y = bf16(w * (x * rsqrt(mean(x^2) + eps))), fp32 math, rows of D (multiple of 256, <= 8192);

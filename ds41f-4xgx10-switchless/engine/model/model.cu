@@ -843,7 +843,11 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   const int kmax = L < 2 ? 0 : kIdxTopk;
   const int* tk = L < 2 ? nullptr : topk[idx_slot(index_source(L))];
   const attn::Compressed ckv = L < 2 ? attn::Compressed{nullptr, nullptr, 0} : step_ckv(kv_slot(kv_source(L)));
-  attn::sparse_attn(U(q), pos_d, attn::WinBounds{}, R, tab, win, ckv, tk, kmax, w.sink, U(o), 2 + kmax / 64,
+  static const int attn_splits_auto = getenv("DSGB10_ATTN_SPLITS_AUTO") ? atoi(getenv("DSGB10_ATTN_SPLITS_AUTO")) : 0;
+  int attn_splits = 2 + kmax / 64;
+  if (attn_splits_auto > 0 && kmax > 0 && R <= kDecodeRows)
+    attn_splits = R <= 2 ? attn_splits : (R <= 4 ? std::min(attn_splits, 5) : (R <= 8 ? std::min(attn_splits, 3) : std::min(attn_splits, 2)));
+  attn::sparse_attn(U(q), pos_d, attn::WinBounds{}, R, tab, win, ckv, tk, kmax, w.sink, U(o), attn_splits,
                     attn::AttnScratch{po, pml, kMaxSplits}, st, true);
   // output projections; wo_b is row-parallel: partial sums, all-reduced in fp32 in rank order, then
   // hc_post into mid and the FFN's collapse (by attn_pre) in the same kernel
@@ -928,9 +932,14 @@ void Model::Impl::l2pf(int win, int L, int R, int n_colls) {
 void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   const LayerW& w = lw[L];
   float* next_pm = pm[(L + 1) & 1];
+  static const bool fuse_mix_ar = getenv("DSGB10_FUSE_MIX_AR") && atoi(getenv("DSGB10_FUSE_MIX_AR")) != 0;
+  const bool use_bulk_ar = wide_ar() && R >= ar_bulk_min(0);
+  const bool use_fuse_mix =
+      fuse_mix_ar && !use_bulk_ar && ((size_t)R * kDim * 4 + (size_t)R * ops::kMixStride * 4 <= ch.cap);
   project(mid, L, 1, R);
-  ops::mix_allreduce(ch, hc_chunks, attn::hc_chunks(0, kDim), R, w.hc_scale[1], w.hc_base[1], next_pm, f_post, f_comb,
-                     sa);
+  if (!use_fuse_mix)
+    ops::mix_allreduce(ch, hc_chunks, attn::hc_chunks(0, kDim), R, w.hc_scale[1], w.hc_base[1], next_pm, f_post, f_comb,
+                       sa);
   if (dumps) {
     dsk::rmsnorm(yraw, w.ffn_norm, R, kDim, kNormEps, y, nullptr, nullptr, st);
     dump(sink, L, "ffn_in", pos0, R, y, kDim * 2);
@@ -1030,9 +1039,9 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
                     &in_d->rows);
   }
   if (route_ring) k_route_copy<<<1, 128, 0, st>>>(ridx, in_d, L, route_ring);
-  join(sa);  // the mixes
+  join(sa);  // the mixes (or hc_project chunks when use_fuse_mix)
   // the experts' partial sums all-reduced, hc_post into the next block's input, and its collapse
-  if (wide_ar() && R >= ar_bulk_min(0)) {  // bulk all-reduce (+ fused hc when WIDE_AR>=3; same bits)
+  if (use_bulk_ar) {  // bulk all-reduce (+ fused hc when WIDE_AR>=3; same bits)
     l2pf(1, L + 1, R, bulk_n_colls(ch.cap, (size_t)R * kDim * 4, true));
     if (wide_ar3()) {
       ops::allreduce_bulk_hc(ch, ymoe, true, R, mid, f_post, f_comb, next_pm, x, yraw, dumps ? sub : nullptr, st);
@@ -1046,6 +1055,10 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
       attn::hc_post(U(sub), U(mid), f_post, f_comb, R, U(x), st);
       attn::hc_pre(U(x), next_pm, R, nullptr, U(yraw), nullptr, st);
     }
+  } else if (use_fuse_mix) {
+    l2pf(1, L + 1, R, 1);
+    ops::allreduce_hc_mix(ch, ymoe, true, R, hc_chunks, attn::hc_chunks(0, kDim), w.hc_scale[1], w.hc_base[1], mid,
+                          next_pm, f_post, f_comb, x, yraw, dumps ? sub : nullptr, st);
   } else {
     l2pf(1, L + 1, R, 1);
     ops::allreduce_hc(ch, ymoe, true, R, mid, f_post, f_comb, next_pm, x, yraw, dumps ? sub : nullptr, st);
@@ -1273,8 +1286,8 @@ void Model::Impl::forward(int R, int ctx, uint32_t flags, Sink* sink, int pos0) 
 namespace {
 constexpr int kCertRowsCta = 16;                       // the head GEMV's output rows per CTA (chead: mt 2, wn 1)
 constexpr int kCertCtas = kVocabPart / kCertRowsCta;
-constexpr int kCertRows = 8;                           // step rows of a certified body, at most (argmax_rows: an even count)
-static_assert(kVocabPart % kCertRowsCta == 0 && kMaxSessRows <= kCertRows, "cert");
+constexpr int kCertRows = kDecodeRows;                   // step rows of a certified body, at most (16; argmax_rows: even)
+static_assert(kVocabPart % kCertRowsCta == 0 && kDecodeRows <= kCertRows && (kCertRows % 2 == 0), "cert");
 
 // Row b = blockIdx.x: xn[b] = an upper bound of ||x_b||_2 (x the normed final hidden); cand[b] = this rank's largest
 // lower bound of a logit, coarse - xn B (B[v]: the row's residual norm plus the rounding slack of both kernels).
@@ -1398,17 +1411,18 @@ __global__ void __launch_bounds__(1024) k_cert_check(const float* logits, const 
 
 void Model::Impl::cert_head(int R) {
   if (R > kCertRows) die("model: a certified body of %d rows", R);
+  const int cr = R <= dsk::kLowRows ? dsk::kLowRows : kCertRows;
   dsk::rmsnorm(yraw, norm_w, R, kDim, kNormEps, hfin, nullptr, nullptr, st);
   dsk::gemv_fp8w_f32(hfin, R, cert.h8, cert.h8s, kVocabPart, kDim, cert.clog, dsk::GemvCfg{2, 1, 8}, st);
-  attn::launch(k_cert_lo, dim3(kCertRows), dim3(1024), 0, st, false, (const float*)cert.clog, (const bf16*)hfin,
+  attn::launch(k_cert_lo, dim3(cr), dim3(1024), 0, st, false, (const float*)cert.clog, (const bf16*)hfin,
                (const float*)cert.B, R, kVocabPart * rank, cert.xn, cert.cand, cert.mask, cert.stats, cert.bscale);
-  comm::argmax_rows(ch, cert.cand, cert.gcand, kCertRows, st);  // COLLECTIVE: each row's threshold over the ranks
-  attn::launch(k_cert_mask, dim3(kCertRows), dim3(1024), 0, st, false, (const float*)cert.clog, (const float*)cert.B,
+  comm::argmax_rows(ch, cert.cand, cert.gcand, cr, st);  // COLLECTIVE: each row's threshold over the ranks
+  attn::launch(k_cert_mask, dim3(cr), dim3(1024), 0, st, false, (const float*)cert.clog, (const float*)cert.B,
                (const float*)cert.xn, (const comm::ArgMax*)cert.gcand, R, logits, cert.mask, cert.stats, cert.force);
   dsk::gemv_bf16x_norm_masked(yraw, norm_w, kNormEps, R, head, kVocabPart, kDim, logits, chead, cert.mask, st);
   if (cert.check) {
     dsk::gemv_bf16x_norm(yraw, norm_w, kNormEps, R, head, kVocabPart, kDim, cert.logits2, nullptr, chead, st);
-    attn::launch(k_cert_check, dim3(kCertRows), dim3(1024), 0, st, false, (const float*)logits, (const float*)cert.logits2,
+    attn::launch(k_cert_check, dim3(cr), dim3(1024), 0, st, false, (const float*)logits, (const float*)cert.logits2,
                  (const float*)cert.clog, (const float*)cert.B, (const float*)cert.xn, R, (const uint8_t*)cert.mask,
                  cert.stats, (const comm::ArgMax*)cert.gcand);
   }

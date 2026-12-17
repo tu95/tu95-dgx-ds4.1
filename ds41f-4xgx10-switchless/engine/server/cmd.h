@@ -153,9 +153,9 @@ struct DecodeEnd {
   uint32_t why = kEndStop;
   int written = 0;     // positions [fed, written) past them were written too (the queued step, rejected
                        // drafts; the draft module's windows hold its block keys up to 5 past the anchor)
-  // DSpark: verify steps, the drafts they verified and accepted, and how many verified 0..5
+  // DSpark (+ Consensus PLD): verify steps, drafts verified and accepted, and steps verifying 0..15 drafts
   int vsteps = 0, verified = 0, accepted = 0;
-  int rows_hist[model::ops::kDrafts + 1] = {};
+  int rows_hist[model::kDecodeRows] = {};
   double gpu_ms[model::kMaxRows + 1] = {};  // spec steps' GPU time (rows, draft pass) by rows, summed
   int gpu_n[model::kMaxRows + 1] = {};
   // the verify-length gate: the threshold each spec step was given (lambda * dC, or --spec-thresh)

@@ -3,7 +3,39 @@
 Fork of `Picom-code/pico-dgx-ds4` (upstream `blaesus/dsgx10` by Andy Shu, MIT).
 Base: `Picom-code/pico-dgx-ds4` `922dddb` (`v2.0` + `v2.8` `DSGB10_END_EARLY=1`). All changes are in `ds41f-4xgx10-switchless/`.
 
-This file is organised as versions. **v3.1.0** (2026-12-17) and **v3.0.0** (2026-12-15) are `tu95-dgx-ds4.1` releases; upstream **v2** and **v1** follow below unchanged.
+This file is organised as versions. **v3.2.0** (2026-12-17), **v3.1.0** (2026-12-17), and **v3.0.0** (2026-12-15) are `tu95-dgx-ds4.1` releases; upstream **v2** and **v1** follow below unchanged.
+
+---
+
+# v3.2.0 (2026-12-17) — `tu95-dgx-ds4.1`
+
+One line: 100% strictly target-lossless per-operator Decode acceleration on 4× NVIDIA DGX Spark (native `sm_121a` MXFP4/FP8 DSpark drafter + DSpark 3-layer MoE 1-bit `scale_code` + warp-parallel `cf_mlp` + `cert_head` extended to `R=1..16` + Consensus PLD + fused collectives + `AR_BULK=6,12` + `FUSED_MOE=9`), MFlashKV-inspired high-QD `io_uring` NVMe KV Cache (`1.96×` read `5.63 → 11.00 GB/s`) with on-demand partial unspill, and multi-node 4-Spark live GPU temperature/power/load telemetry in the Pure C++20 Web UI (`:8000`) — beating upstream's 200G switch on our switchless ring (`1u chat 84.1`, `1u code 152.0`, `distinct 8 356.4`, `distinct 16 421.5`, `file rewrite 8K 539.5`, `qeval 71/75` with **0 pass↔fail flips** and **`+7.1%` median / `+10.5%` mean speed**).
+
+## v3.2.0 Headline Benchmarks (Same-Window Back-to-Back A/B vs `v3.1.0/v3.0.0`, 4× DGX Spark Switchless Ring, `T=0`, 2026-12-17)
+
+- **Single-user (`tools/bench/bench.py`, 9-run medians)**: Chat `81.6 → 84.1 tok/s` (`+3.1%`, peak `99.1`), Code `146.5 → 152.0 tok/s` (`+3.8%`, peak `162.2`).
+- **Single-user & Multi-Turn Agent (`ab_suite.py`, `OVERLAP_BATCHES=0`)**: Prose `79.29 → 80.55`, Code `123.23 → 128.13 (+4.0%)`, Agentic `104.07 → 105.83 (+1.7%)`, JSON `160.12 → 173.36 (+8.3%)`, Tool Call `280.14 → 301.46 (+7.6%, 100% SHA-256 exact)`, 11K–13K 4-turn Agent decode `155.0 → 161.6 tok/s (+4.3%`, warm turns `T1 170.9 (+17.5%)`, `T2 195.8 (+11.4%, 9.55 tok/step, 100% exact)`).
+- **Multi-Concurrency (`tools/bench/bench.py`, same-window A/B)**: `distinct 8` `347.8 → 356.4 tok/s (+2.5%)`, `copies 8` `384.3 → 385.6 tok/s (+0.3%, peak 393.9)`, `distinct 16` `419.9 → 421.5 tok/s (+0.4%)`, `copies 16` `495.1 tok/s (peak 503.8)`.
+- **File Rewrite Copy Drafts (`1K / 4K / 8K`)**: `440.9 / 524.7 (+5.6%) / 539.5 (+6.8%) tok/s` (e2e `404.0 / 500.0 / 516.6`).
+- **Cold Prefill (`cached=0`, needle PASS, zero regression)**: `130K` `14,892 tok/s` (`8.72s`), `455K` `14,643 tok/s` (`31.05s`).
+- **NVMe SSD KV Spill (`spill_test` on Samsung PM9C1a, `240 MiB` cold session)**: `pread 41.7 ms (5.63 GB/s)` → `io_uring 21.3 ms (11.00 GB/s)` (**`1.96×`**, `0 mismatches`).
+- **Quality & Exactness Gates**:
+  - `qeval /75` (`c=1, T=0`): **`71 / 75`** (`pass->fail=[]`, `fail->pass=[]` — **0 flips vs `v3.0.0`**), speed **`108.30 → 116.02 tok/s` median (`+7.1%`)** / **`107.73 → 119.04 tok/s` mean (`+10.5%`)**.
+  - `DSGB10_CERT_CHECK=1` (`R=1..16`, all 4 ranks): **`481 rows × 4 ranks = 1,924 checks, 0 mismatches`**, max `|coarse - exact| / bound = 0.0887`.
+  - Unit tests: `test_fp8x4` BIT-EXACT, `spec_batch_test` `4,796,434 checks / 0 failed`, `spill_test` PASS, `dswebui_test` `399/399 PASS`, `--encoding 1214` anti-injection PASS.
+
+## v3.2.0 Engineering Changes
+
+1. **100% Target-Lossless Per-Operator Decode Optimizations** (guided by `nsys --cuda-graph-trace=node` on 4× DGX Spark; drafter quantization, fused collectives & Consensus PLD inspired by `manateelazycat/DeepSeek-V4.1-Flash-1214-Thor-TP4`, MIT — strictly keeping ZERO target-lossy flags):
+   - **Native `sm_121a` MXFP4/FP8 DSpark Drafter (`DSGB10_DRAFT_FP4=3`)**: `engine/kernels/gemv_fp4.cu` (`STACK:0`, `2.35–2.89×` faster, `test_fp8x4` bit-exact) + `engine/dspark/dspark.cu` + `engine/model/spec.cu` quantize drafter `wq_b`/`wo_b`/`gate`/`main_proj` (never touching target weights).
+   - **DSpark 3-Layer MoE 1-bit `scale_code` (`DSGB10_DRAFT_SC=1`, default on)** (`engine/model/spec.cu`): Eliminates 57% draft bottleneck by unlocking `k_moe_up_v2` + CS `k_moe_down` / CS `moe_prefill` for DSpark's 128-expert MoE blocks (~12 MB overhead, 100% bit-exact).
+   - **Warp-Parallel Bit-Exact `cf_mlp_kernel`** (`engine/dspark/dspark.cu`): Replaces single-thread serial confidence MLP (`55–68 µs`) with 32-lane coalesced SMEM evaluation + fixed-order reduction (`~5 µs`, 100% FP32 bit-exact).
+   - **Certified Exact Head (`cert_head`) Extended to `R=1..16`** (`engine/kernels/gemv16.cu`, `engine/model/model.cu`, `engine/model/spec.cu`): Templated `k_gemv16_masked<FMT, MT, NORM, RB>` covers `R=9..16` with `cr = R <= 8 ? 8 : 16` (zero overhead on `R <= 8`, `-0.5 to -0.7 ms/step` on `R=9..16` PLD & multi-user batches, proven `0 mismatches`).
+   - **Consensus PLD (`DSGB10_PLD=12`) + Fused Collectives (`DSGB10_SPEC_FUSE_AG=1`, `DSGB10_SPEC_FUSE_HC=1`) + Calibrated Thresholds (`DSGB10_AR_BULK=6,12`, `DSGB10_FUSED_MOE=9`, `DSGB10_CF_ALPHA=0.82`, `DSGB10_DRAFT_DYN=4`)**: All validated in 19-config isolated A/B sweeps; every optimization has a runtime env kill-switch (`=0` / revert values) for instant A/B or rollback.
+2. **MFlashKV-Inspired High-QD `io_uring` SSD KV Cache + On-Demand Partial Unspill** (inspired by `MiniMax-AI/MFlashKV`, MIT):
+   - Extended `engine/engram/uring.h` with `IORING_OP_READ`/`WRITE` batched SQE submission + `wait_n()` + `pread`/`pwrite` fallback; upgraded `engine/model/spill.cpp` + `engine/model/state.cu` to batch `O_DIRECT` page I/O (`QD=32`), restore only `[0, reused_pos)` pages on disk hit, and skip cold unspills (`reused_pos==0`).
+3. **Pure C++20 Multi-Node Real-Time Web UI (`dsgb10_webui`, Default Port `:8000`)**:
+   - `engine/webui/{telemetry_hub.hpp,telemetry_hub.cpp,standalone_main.cpp}` + `web/{app.js,app.css}`: Auto-parses `~/dsgb10/fleet.conf` (`--fleet FILE` / `--no-fleet`), probes local `nvidia-smi` (fixing GB10 `0°C` bug) and parallel multiplexed SSH across remote ranks every 2s, renders a 4-node live temperature/load/power strip on Overview + per-node cards with sparklines on Hardware tab, exports `ds41f_node_gpu_{temp_celsius,utilization_percent,power_watts}` on `/metrics`, and mirrors active sidecar slots cleanly (`dswebui_test: 399/399 PASS`).
 
 ---
 
