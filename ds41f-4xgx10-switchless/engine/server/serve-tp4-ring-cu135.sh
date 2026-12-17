@@ -55,6 +55,7 @@ fi
 MODEL_NAME="${MODEL_NAME:-deepseek-v4.1-flash-uncensored}"
 DSGB10_ENCODING="${DSGB10_ENCODING:-1214}"
 MAX_TOKENS="${MAX_TOKENS:-262144}"
+DISK_GIB="${DISK_GIB:-128}"
 export FLEET="${FLEET:-$HOME/dsgb10/fleet.conf}"
 export DSGB10_HOME="${DSGB10_HOME:-$HOME/dsgb10/service}"
 export DSGB10_KEY_FILE="${DSGB10_KEY_FILE:-$HOME/dsgb10/api-key}"
@@ -95,7 +96,7 @@ if [ "${ENABLE_VISION:-1}" = "1" ]; then
   VISION_ARGS="--vision-addr 127.0.0.1:18950 --max-image-rows-in-flight 40000"
 fi
 
-export DSGB10_ENGINE_ARGS="--max-ctx 1048576 --slots 16 --big-slots 16 --disk-gib 128 --keep-days 14 \
+export DSGB10_ENGINE_ARGS="--max-ctx 1048576 --slots 16 --big-slots 16 --disk-gib ${DISK_GIB} --keep-days 14 \
   --prefill-rows 16384 --ring-cap 8388608 ${PREFAULT_ARGS} \
   ${CUDA_LIB_ARGS} \
   --setenv DSGB10_BUDGET=1 --setenv DSGB10_END_EARLY=1 ${OEA_ARGS} \

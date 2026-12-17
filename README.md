@@ -37,10 +37,12 @@
 
 ## ✧ 快速上手：一句话交给 Coding Agent 自动部署
 
+> **默认生产配置说明**：本引擎开箱默认直接开启 **`16 路 × 1M` 全大上下文槽位**（`--max-ctx 1048576 --slots 16 --big-slots 16`，16 路并发全部满血 1M 上下文）；同时每台 DGX Spark 节点默认直接划出 **本地 `128 GiB` NVMe 硬盘空间作为 KV Cache 磁盘池**（`--disk-gib 128`，四节点合计 `512 GiB` 持久化 KV Cache 池，会直接占用每台机器最多 `128 GiB` 本地 SSD 空间，可通过 `DISK_GIB` 按需调整）。
+
 在 4× NVIDIA DGX Spark（Rank 0 主节点）上，直接复制下面这一句话发给 **Claude Code / Codex / OpenClaw / Cursor**，Agent 会严格按 [`DEPLOY_AGENT.md`](DEPLOY_AGENT.md) 自动完成预编译运行包校验、CUDA 13.5 兼容层配置、200G 环网验收、权重下载/转换、四节点页缓存清理、服务拉起与端到端验收：
 
 ```text
-请阅读并严格按照 https://raw.githubusercontent.com/tu95/tu95-dgx-ds4.1/main/DEPLOY_AGENT.md 的步骤，在这套 4× NVIDIA DGX Spark（200G ConnectX-7 环形直连）集群上自动部署并验收 tu95-dgx-ds4.1 v3.1.0：拉取预编译 CUDA 13.5 Full-LTO 离线运行包并校验 SHA-256（580 驱动自动配 user-space cuda-compat-13-5，免升级系统驱动与免编译），按本机网络环境自动配置 fleet.conf 与 200G 环网验收，拉取/复用 DeepSeek-V4.1-Flash-1214 权重（国内优先走魔搭社区 ModelScope 免代理直连；如需补丁叠层可用内置 dsw_patch 1 秒无损合入），四节点清页缓存后以 --encoding 1214 + 16×1M 全大槽位 + 512 GiB NVMe KV 池启动 :8888 OpenAI API、:18950 视觉侧车与 :5599 纯 C++20 实时 Web UI，最后跑通 /v1/models、流式推理、1214 控制符防注入校验并汇报完整访问地址与实测状态。
+请阅读并严格按照 https://raw.githubusercontent.com/tu95/tu95-dgx-ds4.1/main/DEPLOY_AGENT.md 的步骤，在这套 4× NVIDIA DGX Spark（200G ConnectX-7 环形直连）集群上自动部署并验收 tu95-dgx-ds4.1 v3.1.0：拉取预编译 CUDA 13.5 Full-LTO 离线运行包并校验 SHA-256（580 驱动自动配 user-space cuda-compat-13-5，免升级系统驱动与免编译），按本机网络环境自动配置 fleet.conf 与 200G 环网验收，拉取/复用 DeepSeek-V4.1-Flash-1214 权重（国内优先走魔搭社区 ModelScope 免代理直连；如需补丁叠层可用内置 dsw_patch 1 秒无损合入），四节点清页缓存后默认直接开满 16 路 × 1M 全大上下文槽位，并默认每节点直接划出 128 GiB 本地 NVMe 硬盘作为 KV Cache 磁盘池（四节点合计 512 GiB，部署时明确告知我本地硬盘占用），以 --encoding 1214 启动 :8888 OpenAI API、:18950 视觉侧车与 :5599 纯 C++20 实时 Web UI，最后跑通 /v1/models、流式推理、1214 控制符防注入校验并汇报完整访问地址、KV Cache 池容量与实测状态。
 ```
 
 ## ✧ 实测基准（tu95-dgx-ds4.1 `v3.0.0` / `v3.1.0`，CUDA 算子逐位一致）

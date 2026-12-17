@@ -7,7 +7,9 @@
 ## 0. Target Architecture & Default Production Profile (`v3.1.0`)
 
 - **Model**: Official `deepseek-ai/DeepSeek-V4.1-Flash-1214` (or any compatible `.safetensors` overlay patched via `dsw_patch`, e.g. `DERISKED-FP8` / abliterated overlays).
-- **Engine**: `tu95-dgx-ds4.1 v3.1.0` — 100% lossless Blackwell `sm_121a` Prefill (`14.5k–14.9k tok/s` cold, `974K` at `14.0k`) & Decode MoE kernels, CUDA 13.5.1 Full-LTO static binary, native `--encoding 1214`, `16×1M` full-context slots + `512 GiB` cluster NVMe KV disk pool (`128 GiB/rank`).
+- **Default Context Slots (Full-Scale, Do NOT Downgrade)**: **`16 × 1M` full-context slots** (`--max-ctx 1048576 --slots 16 --big-slots 16`) enabled out of the box — every single one of the 16 concurrent slots gets the full 1M context window (`16M` aggregate slot capacity).
+- **Default Local NVMe KV Cache Pool (Explicit Disk Notice to User)**: **`128 GiB` per node on local NVMe SSD** (`--disk-gib 128`, 4 nodes = **`512 GiB` cluster KV Cache pool**, stored in `~/dsgb10/spill`). **Explicitly inform the user** that this directly allocates up to `128 GiB` of local hard-drive space on each DGX Spark as a persistent L2 KV Cache pool (for fast long-context/multi-turn cache reuse and restart persistence); users with tighter disks can override via `DISK_GIB=<N>`.
+- **Engine**: `tu95-dgx-ds4.1 v3.1.0` — 100% lossless Blackwell `sm_121a` Prefill (`14.5k–14.9k tok/s` cold, `974K` at `14.0k`) & Decode MoE kernels, CUDA 13.5.1 Full-LTO static binary, native `--encoding 1214`, `--max-tokens 262144`.
 - **Services on Rank 0**:
   - OpenAI-compatible API + Prometheus `/metrics`: `http://127.0.0.1:8888/v1` (or LAN IP via `DSGB10_ADDR`)
   - Pure C++20 Real-Time Web UI & Benchmark Dashboard (`dsgb10_webui`, ~4 MiB RAM): `http://<rank0-ip>:5599/`
@@ -204,7 +206,9 @@ nohup python3 "$BUNDLE_DIR/tools/vision/vision_encoder.py" \
   > ~/dsgb10/logs/vision.log 2>&1 &
 ```
 
-### 6.2 Start the 4× DGX Spark Engine (`v3.1.0`, `--encoding 1214`, `16×1M` + `512 GiB` KV Pool)
+### 6.2 Start the 4× DGX Spark Engine (`v3.1.0`, Default `16×1M` Slots + `128 GiB/Node` Local SSD KV Cache Pool)
+
+> **User Disk Notice**: By default, `serve-tp4-ring-cu135.sh` opens all **`16 × 1M` full-context slots** (`--max-ctx 1048576 --slots 16 --big-slots 16`) and allocates **`128 GiB` of local NVMe disk per node** (`--disk-gib 128`, 4 nodes = `512 GiB` total) in `~/dsgb10/spill` as the persistent KV Cache pool. Clearly let the user know this directly uses up to `128 GiB` of local disk per node (override with `DISK_GIB=<N>` if needed).
 
 ```bash
 CKPT="$CKPT" \
@@ -213,10 +217,12 @@ DSGB10_ADDR="${DSGB10_ADDR:-127.0.0.1}" \
 DSGB10_PORT="${DSGB10_PORT:-8888}" \
 DSGB10_ENCODING=1214 \
 MAX_TOKENS=262144 \
+DISK_GIB=128 \
 "$BUNDLE_DIR/scripts/serve-tp4-ring-cu135.sh" start
 ```
 
 Useful optional environment variables:
+- `DISK_GIB=128` — local NVMe KV Cache disk pool per node (default **`128 GiB/node` = `512 GiB` cluster total**; directly uses local SSD space in `~/dsgb10/spill`).
 - `DSGB10_ADDR="127.0.0.1 <rank0-lan-ip>"` — bind both loopback and private LAN IP (never `0.0.0.0`).
 - `ENGRAM_PREFAULT=1` — commit the 4 GiB Engram hot-row cache at startup via `MADV_POPULATE_WRITE` so `MemAvailable` stays completely flat over long production uptime.
 - `ENABLE_OEA=0` — disable OEA if you require strict multi-user determinism.
