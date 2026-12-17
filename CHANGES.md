@@ -8,17 +8,17 @@ Fork of [`Picom-code/pico-dgx-ds4`](https://github.com/Picom-code/pico-dgx-ds4) 
 
 First clean, unified release consolidating all 100% target-lossless Blackwell `sm_121a` Prefill & Decode optimizations, `io_uring` NVMe KV Cache, native `1214` support, and multi-node 4-Spark Web UI (`:8000`) — with **zero added target quantization, zero expert pruning, zero relaxed acceptance, and `ENABLE_OEA=0` (zero lossy multi-user MoE re-routing) by default**.
 
-### Verified Full-Precision Benchmarks (`DSGB10_OEA=0`, 4× DGX Spark Switchless 200G Ring, `T=0`)
-- **Cold Prefill (`cached=0`, needle PASS)**: `14.5k–14.9k tok/s` (`130K` `14,892`, `455K` `14,643`, `974K` `13,977`; tested up to `5M`).
-- **Single-User (`tools/bench/bench.py`, 9-run medians)**: Chat **`84.1 tok/s`** (peak `99.1`), Code **`152.0 tok/s`** (peak `162.2`).
-- **Single-User & Agent (`ab_suite.py`, `OVERLAP_BATCHES=0`)**: Prose `80.6` (exact), Code `128.1`, Agentic `105.8`, JSON `173.4` (exact), Tool Call **`301.5`** (exact, `7.91 tok/step`), 11K–13K 4-turn Agent decode avg **`161.6 tok/s`** (warm turns `T1 170.9`, `T2 195.8`, `9.55 tok/step`, TTFT `111–120 ms`).
-- **Pure Full-Precision Multi-Concurrency (`DSGB10_OEA=0`, 100% native Top-6 MoE routing)**: `distinct 8` **`294.4 tok/s`** (`292.2 / 296.6`), `copies 8` **`328.4 tok/s`**, `distinct 16` **`360.5 tok/s`** (`361.7 / 357.6 / 362.2`), `copies 16` **`431.2 tok/s`** (peak `439.6`).
-- **File Rewrite Copy Drafts (`1K / 4K / 8K`)**: **`440.9 / 524.7 / 539.5 tok/s`** (e2e `404.0 / 500.0 / 516.6`).
-- **NVMe SSD KV Cache (`spill_test`, PM9C1a, `240 MiB`)**: `io_uring` `21.3 ms (11.00 GB/s)` vs `pread` `41.7 ms (5.63 GB/s)` (**`1.96×`**, `0 mismatches`) + on-demand partial unspill.
+### Verified Full-Precision Benchmarks (Every Metric 3-Run Averaged, `DSGB10_OEA=0`, 4× DGX Spark Switchless 200G Ring, `T=0`, 645 reqs / 0 restarts)
+- **Cold Prefill (`cached=0`, 24/24 needles PASS, 3-run means)**: `24K` `13,717` (`1.73s`), `43K` `14,252` (`2.94s`), `76K` `14,565` (`5.09s`), `130K` **`14,828`** (`8.60s`), `271K` `14,743` (`18.03s`), `455K` `14,529` (`30.73s`), `787K` `14,195` (`54.40s`, warm KV TTFT **`0.107s`** = `508×`, decode **`94.5 tok/s`**), `974K` **`13,957 tok/s`** (`68.46s`).
+- **Single-User (`tools/bench/bench.py`, 3× `c1 9` = 27 runs each)**: Chat **`83.8 tok/s`** (`84.1 / 83.2 / 84.1`), Code **`148.2 tok/s`** (`149.5 / 150.8 / 144.3`).
+- **Single-User & Agent (`ab_suite.py`, 3-run means, `OVERLAP_BATCHES=0`)**: Prose `80.6` (exact), Code `127.9`, Agentic `105.9`, JSON `172.6` (exact), Tool Call **`301.7`** (exact), 11K–13K 4-turn Agent decode avg **`162.3 tok/s`** (`T0 137.8 / T1 166.7 / T2 195.9 / T3 159.2`, warm TTFT `112–117 ms`).
+- **Pure Full-Precision Multi-Concurrency (`DSGB10_OEA=0`, 3-run means, 100% native Top-6 MoE routing)**: `distinct 8` **`294.4 tok/s`** (`293.0 / 295.9 / 294.3`), `copies 8` **`322.2 tok/s`** (`331.1 / 311.3 / 324.2`), `distinct 16` **`363.9 tok/s`** (`364.1 / 362.9 / 364.8`), `copies 16` **`420.2 tok/s`** (`423.1 / 417.2 / 420.3`).
+- **File Rewrite Copy Drafts (`1K / 4K / 8K`, 3-run means)**: **`441.8 / 529.0 / 543.5 tok/s`** (e2e `405.3 / 503.3 / 520.5`).
+- **NVMe SSD KV Cache (`spill_test`, PM9C1a, `224 MiB`, 3-run means)**: `io_uring QD=32` read **`19.0 ms (12.37 GB/s, 1.94×)`** & write **`23.3 ms (10.08 GB/s, 1.58×)`** vs `pread/pwrite 36.8 ms (6.38 GB/s)` (`0 mismatches`), live engine spill `8.8–11.1 GB/s`.
 - **Quality & Exactness Gates**:
-  - `qeval /75` (`c=1, T=0`): **`71 / 75`** (**0 pass↔fail flips** vs baseline; median `116.02 tok/s` `+7.1%`, mean `119.04 tok/s` `+10.5%`).
+  - `qeval /75` (`c=1, T=0`, 3 runs): **`71 / 75`** on all 3 runs (`71 / 71 / 71`, 0 flips, 3-run mean speed `113.6` med / `115.3` mean tok/s, `79.1s`).
   - `DSGB10_CERT_CHECK=1` (`R=1..16`, all 4 ranks): **`481 rows × 4 ranks = 1,924 checks, 0 mismatches`**, max `|coarse - exact| / bound = 0.0887`.
-  - Unit tests: `test_fp8x4` BIT-EXACT, `spec_batch_test` `4,796,434/0`, `spill_test` PASS, `dsw_patch_test` `23/23`, `dsfront` `50/50`, `dswebui_test` `399/399`, `--encoding 1214` anti-injection PASS.
+  - Unit tests: `test_fp8x4` BIT-EXACT, `spec_batch_test` `4,796,434/0`, `spill_test` `3/3` PASS, `dsw_patch_test` `23/23`, `dsfront` `50/50`, `dswebui_test` `399/399`, `--encoding 1214` anti-injection PASS.
 
 ### Key Engineering Components
 1. **100% Target-Lossless Blackwell `sm_121a` Prefill & Decode Engine (`dsgb10_rank`, CUDA 13.5.1 Full-LTO)**:
